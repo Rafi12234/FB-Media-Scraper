@@ -1148,7 +1148,7 @@ async function restoreInstagramQueue(){
   await sessionsReady;
   if(resetting)return;
   const pending=[...imageResolveSessions.values()].filter(s=>s.autoPending||s.resolvePending);
-  if(!pending.length)return; // The lightweight alarm may wake the worker, but never keeps it alive.
+  if(!pending.length){await chrome.alarms.clear(IG_ALARM);return;}
   for(const session of pending){
     if(session.resolvePending)kickResolution(session);
     else if(session.autoPending)await queueInstagramBatches(session,session.manualBatch||0);

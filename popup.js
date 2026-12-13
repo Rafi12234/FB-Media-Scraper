@@ -23,8 +23,17 @@ async function refreshGlobalStatus(){
   try{
     const status=await chrome.runtime.sendMessage({type:'GET_GLOBAL_JOB_STATUS'});
     if(resetBusy||revision!==uiRevision||!status?.ok)return;
-    globalActive=status.active;
-    if(!status.active)return;
+    const wasActive=globalActive;globalActive=status.active;
+    if(!status.active){
+      if(wasActive){
+        const last=status.progress;
+        if(last?.type==='DOWNLOAD_ERROR')setStatus(last.message || 'Download paused; Resume or Save partial ZIP.');
+        else if(last?.type==='DOWNLOAD_DONE')setStatus(last.partial?'Partial ZIP saved; resume for remaining images.':'Background download complete.');
+        else setStatus('Background job finished. Check saved batches.');
+        restoreBatchButtons();
+      }
+      return;
+    }
     const job=status.jobs[0],progress=status.progress;
     if(job?.resolving)setStatus(`Background: ${job.pageTitle} — resolving ${job.cursor}/${job.total}`);
     else if(progress?.type==='DOWNLOAD_PROGRESS'&&progress.stage==='download')setStatus(`Background download: ${progress.current}/${progress.total} images`);
