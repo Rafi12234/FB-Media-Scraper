@@ -532,28 +532,6 @@ function cancelResolveImages() {
 
 
 
-function checkDeviceAccessFromContent() {
-  return new Promise((resolve) => {
-    chrome.runtime.sendMessage({ type: "CHECK_DEVICE" }, (response) => {
-      const err = chrome.runtime.lastError;
-      resolve(Boolean(!err && response && response.allowed));
-    });
-  });
-}
-
-function sendUnauthorizedContentResponse(sendResponse) {
-  sendResponse({
-    ok: false,
-    allowed: false,
-    message: "Unauthorized device. This extension is locked to approved devices only.",
-    pageUrl: window.location.href,
-    pageTitle: getStablePageTitle(),
-    extractedAt: new Date().toISOString(),
-    images: [],
-    videos: []
-  });
-}
-
 async function resolveFullSizeImages() {
   if (!state.options.includeImages) return;
   if (state.resolvingImages) return;
@@ -634,18 +612,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !message.type) return;
 
   if (message.type === "START") {
-    checkDeviceAccessFromContent().then((allowed) => {
-      if (!allowed) {
-        sendUnauthorizedContentResponse(sendResponse);
-        return;
-      }
-
-      state.options = Object.assign({}, defaultOptions, message.options || {});
-      cancelResolveImages();
-      runScrape();
-      sendResponse({ ok: true });
-    });
-    return true;
+    state.options = Object.assign({}, defaultOptions, message.options || {});
+    cancelResolveImages();
+    runScrape();
+    sendResponse({ ok: true });
+    return;
   }
 
   if (message.type === "STOP") {
@@ -668,22 +639,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "GET_RESULTS") {
-    checkDeviceAccessFromContent().then((allowed) => {
-      if (!allowed) {
-        sendUnauthorizedContentResponse(sendResponse);
-        return;
-      }
-
-      sendResponse({
-        ok: true,
-        pageUrl: window.location.href,
-        pageTitle: getStablePageTitle(),
-        extractedAt: new Date().toISOString(),
-        images: Array.from(state.images),
-        videos: Array.from(state.videos)
-      });
+    sendResponse({
+      ok: true, platform: "facebook", pageUrl: window.location.href,
+      pageTitle: getStablePageTitle(), extractedAt: new Date().toISOString(),
+      images: Array.from(state.images), videos: Array.from(state.videos)
     });
-    return true;
+    return;
   }
 
   if (message.type === "PING") {
@@ -692,27 +653,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "EXTRACT_DIRECT_VIDEOS") {
-    checkDeviceAccessFromContent().then((allowed) => {
-      if (!allowed) {
-        sendResponse({ ok: false, allowed: false, directVideos: [], message: "Unauthorized device" });
-        return;
-      }
-      const directVideos = extractDirectVideosFromDom();
-      sendResponse({ ok: true, directVideos });
-    });
-    return true;
+    sendResponse({ ok: true, directVideos: extractDirectVideosFromDom() });
+    return;
   }
-
   if (message.type === "RESOLVE_VIDEOS") {
-    checkDeviceAccessFromContent().then((allowed) => {
-      if (!allowed) {
-        sendResponse({ ok: false, allowed: false, directVideos: [], skipped: 0, message: "Unauthorized device" });
-        return;
-      }
-      resolveVideoLinks().then((result) => {
-        sendResponse(result);
-      });
-    });
+    resolveVideoLinks().then(sendResponse).catch(() => sendResponse({ directVideos: [], skipped: 0 }));
     return true;
   }
 

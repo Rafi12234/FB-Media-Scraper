@@ -9,106 +9,13 @@ const activeBatchDownloads = new Set();
 let autoDownloadQueue = Promise.resolve();
 
 
-// =========================
-// Basic MAC Device Lock
-// =========================
-// This extension can only run on devices whose MAC address exists in this list.
-// Current allowed device MAC from your getmac output: D8-43-AE-14-32-81
-const DEVICE_HOST_NAME = "com.fb_media_scraper.device_check";
-const ALLOWED_MAC_ADDRESSES = [
-  "D8:43:AE:14:32:81"
-];
-const DEVICE_CHECK_CACHE_MS = 5 * 60 * 1000;
-
-let deviceAccessCache = {
-  checkedAt: 0,
-  allowed: false,
-  macs: [],
-  error: ""
-};
-
-function normalizeMacAddress(mac) {
-  return String(mac || "")
-    .trim()
-    .toUpperCase()
-    .replace(/-/g, ":");
-}
-
-function isAllowedDeviceMac(macs) {
-  const allowedSet = new Set(ALLOWED_MAC_ADDRESSES.map(normalizeMacAddress));
-  return (Array.isArray(macs) ? macs : []).some((mac) => allowedSet.has(normalizeMacAddress(mac)));
-}
-
-function checkDeviceAccess(force = false) {
-  return new Promise((resolve) => {
-    const now = Date.now();
-
-    if (
-      !force &&
-      deviceAccessCache.checkedAt &&
-      now - deviceAccessCache.checkedAt < DEVICE_CHECK_CACHE_MS
-    ) {
-      resolve(deviceAccessCache);
-      return;
-    }
-
-    if (!chrome.runtime || typeof chrome.runtime.sendNativeMessage !== "function") {
-      deviceAccessCache = {
-        checkedAt: Date.now(),
-        allowed: false,
-        macs: [],
-        error: "Native messaging is not available. Check manifest permission."
-      };
-      resolve(deviceAccessCache);
-      return;
-    }
-
-    chrome.runtime.sendNativeMessage(
-      DEVICE_HOST_NAME,
-      { type: "GET_MACS" },
-      (response) => {
-        const err = chrome.runtime.lastError;
-
-        if (err || !response || response.ok === false) {
-          deviceAccessCache = {
-            checkedAt: Date.now(),
-            allowed: false,
-            macs: [],
-            error: err ? err.message : response && response.error ? response.error : "Device check failed"
-          };
-          resolve(deviceAccessCache);
-          return;
-        }
-
-        const macs = Array.isArray(response.macs) ? response.macs : [];
-        const allowed = isAllowedDeviceMac(macs);
-
-        deviceAccessCache = {
-          checkedAt: Date.now(),
-          allowed,
-          macs,
-          error: allowed ? "" : "Unauthorized device"
-        };
-        resolve(deviceAccessCache);
-      }
-    );
-  });
-}
-
-function sendUnauthorizedResponse(sendResponse, error) {
-  sendResponse({
-    ok: false,
-    allowed: false,
-    message: error || "Unauthorized device. This extension is locked to approved devices only."
-  });
-}
-
 function saveSessions() {
   const sessionsData = {};
   imageResolveSessions.forEach((session, key) => {
     sessionsData[key] = {
       sessionId: session.sessionId,
       pageTitle: session.pageTitle,
+      platform: session.platform || "facebook",
       imageBaseName: session.imageBaseName,
       timestamp: session.timestamp,
       batchTotal: session.batchTotal,
@@ -129,6 +36,7 @@ function loadSessions() {
         imageResolveSessions.set(key, {
           sessionId: data.sessionId,
           pageTitle: data.pageTitle,
+          platform: data.platform || "facebook",
           imageBaseName: data.imageBaseName,
           timestamp: data.timestamp,
           batchTotal: data.batchTotal,
@@ -702,7 +610,7 @@ async function ensureContentScript(tabId) {
     try {
       await chrome.scripting.executeScript({
         target: { tabId },
-        files: ["content.js"]
+        files: ["image_range.js", "content.js"]
       });
       await sendMessageToTab(tabId, { type: "PING" });
       return true;
@@ -1258,90 +1166,72 @@ async function handleDownloadImageBatchMessage(message, sendResponse) {
   sendResponse({ ok: true });
 }
 
+function instagramSenderProfile(sender) {
+  try {
+    const u = new URL(sender.tab.url);
+    return u.protocol === "https:" && ["instagram.com","www.instagram.com","m.instagram.com"].includes(u.hostname) && /^\/[A-Za-z0-9._]{1,30}\/?$/.test(u.pathname) ? u.pathname.split("/").filter(Boolean)[0].toLowerCase() : "";
+  } catch (_) { return ""; }
+}
+function queueInstagramBatches(session) {
+  if (session.directQueued) return;
+  session.directQueued = true;
+  autoDownloadQueue = autoDownloadQueue.then(async () => {
+    for (const [index, items] of session.batches) {
+      if (!items.length || session.downloadedBatches.has(index) || activeBatchDownloads.has(session.sessionId + ":" + index)) continue;
+      const result = await runImageBatch(session, index);
+      if (!result.ok) { sendProgress({ type: "DOWNLOAD_ERROR", message: "Instagram download paused. Resume the batch or save a partial ZIP." }); break; }
+    }
+  }).catch(err => sendProgress({ type: "DOWNLOAD_ERROR", message: err.message })).finally(() => { session.directQueued = false; });
+}
+async function prepareInstagramImages(message, sender) {
+  await sessionsReady;
+  const profile = instagramSenderProfile(sender);
+  if (!profile || message.pageTitle !== profile || !/^ig_[a-z0-9_]+$/i.test(message.sessionId || "")) throw new Error("Invalid Instagram profile collection.");
+  if (imageResolveSessions.has(message.sessionId)) {
+    const existing = imageResolveSessions.get(message.sessionId);
+    if (existing.platform !== "instagram" || existing.pageTitle !== profile) throw new Error("Invalid Instagram session.");
+    return { ok: true };
+  }
+  const seen = new Set();
+  const items = (Array.isArray(message.images) ? message.images : []).filter(item => {
+    try {
+      const u = new URL(item.url);
+      if (!Number.isSafeInteger(item.index) || item.index < 1 || seen.has(item.index) || u.protocol !== "https:" || u.username || u.password || !(u.hostname.endsWith(".cdninstagram.com") || u.hostname.endsWith(".fbcdn.net")) || !/\.(jpe?g|png|webp|avif|gif)$/i.test(u.pathname)) return false;
+      seen.add(item.index); return true;
+    } catch (_) { return false; }
+  });
+  if (!items.length) throw new Error("No valid Instagram image URLs.");
+  const chunks = chunkArray(items, IMAGE_BATCH_SIZE);
+  const session = { sessionId: message.sessionId, platform: "instagram", pageTitle: profile, imageBaseName: sanitizeBaseName(profile) || "image", timestamp: formatTimestamp(new Date()), batchTotal: chunks.length, batches: new Map(chunks.map((batch,i) => [i+1,batch])), batchCandidates: new Map(), downloadedBatches: new Set() };
+  imageResolveSessions.set(session.sessionId, session);
+  try { await saveSessions(); } catch (err) { imageResolveSessions.delete(session.sessionId); throw err; }
+  for (const [batchIndex, batch] of session.batches) sendProgress({ type: "IMAGE_BATCH_READY", sessionId: session.sessionId, batchIndex, batchTotal: session.batchTotal, resolvedCount: batch.length, pageTitle: profile });
+  if (message.autoDownload) queueInstagramBatches(session);
+  return { ok: true };
+}
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (!message || !message.type) {
-    return;
-  }
-
-  if (message.type === "CHECK_DEVICE") {
-    checkDeviceAccess(true).then((device) => {
-      sendResponse({
-        ok: true,
-        allowed: device.allowed,
-        macs: device.macs,
-        error: device.error
-      });
-    });
-    return true;
-  }
-
+  if (!message || !message.type) return;
+  const respond = promise => { Promise.resolve(promise).then(sendResponse).catch(err => sendResponse({ ok: false, message: err.message })); return true; };
+  if (message.type === "PREPARE_INSTAGRAM_IMAGES") return respond(prepareInstagramImages(message, sender));
+  if (message.type === "START_INSTAGRAM_BATCHES") return respond((async () => {
+    await sessionsReady;
+    const session = imageResolveSessions.get(message.sessionId);
+    if (!session || session.platform !== "instagram" || session.pageTitle !== instagramSenderProfile(sender)) throw new Error("Instagram batch not found.");
+    if (session.downloadedBatches.size === session.batchTotal) return { ok: true, message: "All selected image batches already downloaded." };
+    queueInstagramBatches(session);
+    return { ok: true, message: "Instagram image download queued." };
+  })());
   if (message.type === "RESOLVE_IMAGES") {
-    checkDeviceAccess().then((device) => {
-      if (!device.allowed) {
-        sendUnauthorizedResponse(sendResponse, device.error);
-        return;
-      }
-      handleResolveImagesMessage(message, sender, sendResponse).catch((err) => {
-        sendResponse({ ok: false, message: err.message, images: [] });
-      });
-    });
-    return true;
+    handleResolveImagesMessage(message, sender, sendResponse).catch(err => sendResponse({ ok: false, message: err.message, images: [] })); return true;
   }
-
-  if (message.type === "CANCEL_RESOLVE_IMAGES") {
-    imageResolveCancel = true;
-    sendResponse({ ok: true });
-    return;
-  }
-
-  if (message.type === "GET_BATCH_STATUS") {
-    checkDeviceAccess().then(async (device) => {
-      if (!device.allowed) return sendUnauthorizedResponse(sendResponse, device.error);
-      try {
-        sendResponse({ ok: true, batches: await listBatchStatuses() });
-      } catch (err) {
-        sendResponse({ ok: false, message: err.message });
-      }
-    });
-    return true;
-  }
-
-  if (message.type === "SAVE_PARTIAL_BATCH") {
-    checkDeviceAccess().then(async (device) => {
-      if (!device.allowed) return sendUnauthorizedResponse(sendResponse, device.error);
-      try {
-        sendResponse(await savePartialBatch(
-          String(message.sessionId || ""), Number(message.batchIndex) || 0
-        ));
-      } catch (err) {
-        sendResponse({ ok: false, message: err.message });
-      }
-    });
-    return true;
-  }
-
+  if (message.type === "CANCEL_RESOLVE_IMAGES") { imageResolveCancel = true; sendResponse({ ok: true }); return; }
+  if (message.type === "GET_BATCH_STATUS") return respond(listBatchStatuses().then(batches => ({ ok: true, batches })));
+  if (message.type === "SAVE_PARTIAL_BATCH") return respond(savePartialBatch(String(message.sessionId || ""), Number(message.batchIndex) || 0));
   if (message.type === "DOWNLOAD_IMAGE_BATCH") {
-    checkDeviceAccess().then((device) => {
-      if (!device.allowed) {
-        sendUnauthorizedResponse(sendResponse, device.error);
-        return;
-      }
-      handleDownloadImageBatchMessage(message, sendResponse).catch((err) => {
-        sendResponse({ ok: false, message: err.message });
-      });
-    });
-    return true;
+    handleDownloadImageBatchMessage(message, sendResponse).catch(err => sendResponse({ ok: false, message: err.message })); return true;
   }
-
   if (message.type === "DOWNLOAD_MEDIA") {
-    checkDeviceAccess().then((device) => {
-      if (!device.allowed) {
-        sendUnauthorizedResponse(sendResponse, device.error);
-        return;
-      }
-      downloadMedia(message.payload || {});
-      sendResponse({ ok: true });
-    });
-    return true;
+    if (downloadInProgress) { sendResponse({ ok: false, message: "Download already running" }); return; }
+    downloadMedia(message.payload || {}); sendResponse({ ok: true });
   }
 });

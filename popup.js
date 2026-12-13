@@ -89,7 +89,7 @@ function addBatchButton(message) {
   wrapper.className = "batch-entry";
   const caption = document.createElement("div");
   caption.className = "batch-caption";
-  caption.textContent = (message.pageTitle || "Facebook images") + " • " + label;
+  caption.textContent = (message.pageTitle || "Media images") + " • " + label;
   const details = document.createElement("div");
   details.className = "batch-caption";
   const download = document.createElement("button");
@@ -98,7 +98,6 @@ function addBatchButton(message) {
   recover.className = "batch-button batch-recover";
 
   download.addEventListener("click", async () => {
-    if (!await checkDeviceBeforeUse()) return;
     download.disabled = true;
     chrome.runtime.sendMessage({ type: "DOWNLOAD_IMAGE_BATCH", sessionId, batchIndex }, (response) => {
       if (chrome.runtime.lastError || !response || !response.ok) {
@@ -110,7 +109,6 @@ function addBatchButton(message) {
     });
   });
   recover.addEventListener("click", async () => {
-    if (!await checkDeviceBeforeUse()) return;
     recover.disabled = true;
     setStatus("Packaging recovered images...");
     chrome.runtime.sendMessage({ type: "SAVE_PARTIAL_BATCH", sessionId, batchIndex }, (response) => {
@@ -228,59 +226,7 @@ function formatTimestamp(date) {
   );
 }
 
-let deviceAllowed = false;
-
-function setMainButtonsDisabled(disabled) {
-  [
-    "startBtn",
-    "stopBtn",
-    "resetBtn",
-    "downloadJson",
-    "downloadTxt",
-    "copyJson",
-    "downloadMedia"
-  ].forEach((id) => {
-    const button = document.getElementById(id);
-    if (button) {
-      button.disabled = disabled;
-    }
-  });
-}
-
-function disableMainButtons() {
-  setMainButtonsDisabled(true);
-}
-
-function enableMainButtons() {
-  setMainButtonsDisabled(false);
-}
-
-function checkDeviceBeforeUse() {
-  return new Promise((resolve) => {
-    chrome.runtime.sendMessage({ type: "CHECK_DEVICE" }, (response) => {
-      const err = chrome.runtime.lastError;
-
-      if (err || !response || !response.allowed) {
-        deviceAllowed = false;
-        disableMainButtons();
-        const message = response && response.error ? response.error : "Unauthorized device";
-        setStatus(message);
-        resolve(false);
-        return;
-      }
-
-      deviceAllowed = true;
-      enableMainButtons();
-      setStatus("Device authorized");
-      resolve(true);
-    });
-  });
-}
-
 document.getElementById("startBtn").addEventListener("click", async () => {
-  const allowed = await checkDeviceBeforeUse();
-  if (!allowed) return;
-
   let options;
   try {
     options = readOptions();
@@ -292,67 +238,54 @@ document.getElementById("startBtn").addEventListener("click", async () => {
   try {
     const response = await sendToActiveTab({ type: "START", options });
     if (response && response.ok === false) {
-      setStatus(response.message || "Unauthorized device");
+      setStatus(response.message || "Unable to complete request");
       return;
     }
-    clearBatchSection();
     setStatus("Running");
   } catch (err) {
-    setStatus("Open a Facebook page tab");
+    setStatus("Open a Facebook page or Instagram public profile (refresh the tab after updating)");
   }
 });
 
 document.getElementById("stopBtn").addEventListener("click", async () => {
-  const allowed = await checkDeviceBeforeUse();
-  if (!allowed) return;
-
   try {
     await sendToActiveTab({ type: "STOP" });
-    setStatus("Stopped");
+    setStatus("Stopped; collected images will be prepared.");
   } catch (err) {
-    setStatus("Open a Facebook page tab");
+    setStatus("Open a Facebook page or Instagram public profile (refresh the tab after updating)");
   }
 });
 
 document.getElementById("resetBtn").addEventListener("click", async () => {
-  const allowed = await checkDeviceBeforeUse();
-  if (!allowed) return;
-
   try {
     await sendToActiveTab({ type: "RESET" });
     updateCounts(0, 0);
     clearBatchSection();
     setStatus("Idle");
   } catch (err) {
-    setStatus("Open a Facebook page tab");
+    setStatus("Open a Facebook page or Instagram public profile (refresh the tab after updating)");
   }
 });
 
 document.getElementById("downloadJson").addEventListener("click", async () => {
-  const allowed = await checkDeviceBeforeUse();
-  if (!allowed) return;
-
   try {
     const data = await sendToActiveTab({ type: "GET_RESULTS" });
     if (data && data.ok === false) {
-      setStatus(data.message || "Unauthorized device");
+      setStatus(data.message || "Unable to complete request");
       return;
     }
     const timestamp = formatTimestamp(new Date());
-    downloadFile(`facebook_media_${timestamp}.json`, JSON.stringify(data, null, 2), "application/json");
+    downloadFile(`${data.platform === "instagram" ? "instagram" : "facebook"}_media_${timestamp}.json`, JSON.stringify(data, null, 2), "application/json");
   } catch (err) {
-    setStatus("Open a Facebook page tab");
+    setStatus("Open a Facebook page or Instagram public profile (refresh the tab after updating)");
   }
 });
 
 document.getElementById("downloadTxt").addEventListener("click", async () => {
-  const allowed = await checkDeviceBeforeUse();
-  if (!allowed) return;
-
   try {
     const data = await sendToActiveTab({ type: "GET_RESULTS" });
     if (data && data.ok === false) {
-      setStatus(data.message || "Unauthorized device");
+      setStatus(data.message || "Unable to complete request");
       return;
     }
     const lines = [];
@@ -374,37 +307,37 @@ document.getElementById("downloadTxt").addEventListener("click", async () => {
       lines.push(`${index + 1}. ${item}`);
     });
     const timestamp = formatTimestamp(new Date());
-    downloadFile(`facebook_media_${timestamp}.txt`, lines.join("\n"), "text/plain");
+    downloadFile(`${data.platform === "instagram" ? "instagram" : "facebook"}_media_${timestamp}.txt`, lines.join("\n"), "text/plain");
   } catch (err) {
-    setStatus("Open a Facebook page tab");
+    setStatus("Open a Facebook page or Instagram public profile (refresh the tab after updating)");
   }
 });
 
 document.getElementById("copyJson").addEventListener("click", async () => {
-  const allowed = await checkDeviceBeforeUse();
-  if (!allowed) return;
-
   try {
     const data = await sendToActiveTab({ type: "GET_RESULTS" });
     if (data && data.ok === false) {
-      setStatus(data.message || "Unauthorized device");
+      setStatus(data.message || "Unable to complete request");
       return;
     }
     await navigator.clipboard.writeText(JSON.stringify(data, null, 2));
     setStatus("Copied JSON to clipboard");
   } catch (err) {
-    setStatus("Open a Facebook page tab");
+    setStatus("Open a Facebook page or Instagram public profile (refresh the tab after updating)");
   }
 });
 
 document.getElementById("downloadMedia").addEventListener("click", async () => {
-  const allowed = await checkDeviceBeforeUse();
-  if (!allowed) return;
-
   try {
     const data = await sendToActiveTab({ type: "GET_RESULTS" });
     if (data && data.ok === false) {
-      setStatus(data.message || "Unauthorized device");
+      setStatus(data.message || "Unable to complete request");
+      return;
+    }
+    if (data.platform === "instagram") {
+      const response = await sendToActiveTab({ type: "DOWNLOAD_INSTAGRAM_IMAGES" });
+      setStatus(response.message || (response.ok ? "Preparing Instagram image batches..." : "Unable to download images"));
+      restoreBatchButtons();
       return;
     }
     let options;
@@ -442,14 +375,16 @@ document.getElementById("downloadMedia").addEventListener("click", async () => {
       setStatus("Downloading media...");
     });
   } catch (err) {
-    setStatus("Open a Facebook page tab");
+    setStatus("Open a Facebook page or Instagram public profile (refresh the tab after updating)");
   }
 });
 
 chrome.runtime.onMessage.addListener((message) => {
   if (message.type === "SCRAPE_PROGRESS") {
     updateCounts(message.images, message.videos);
-    if (message.resolvingImages) {
+    if (message.error) {
+      setStatus(message.error);
+    } else if (message.resolvingImages) {
       setStatus("Resolving images...");
     } else if (message.running && (message.imageCandidates || 0) > 0) {
       setStatus(`Collecting links ${message.imageCandidates}`);
@@ -535,10 +470,7 @@ chrome.runtime.onMessage.addListener((message) => {
   }
 });
 
-disableMainButtons();
-
-checkDeviceBeforeUse().then((allowed) => {
-  if (!allowed) return;
+(function initialize() {
 
   loadOptions();
   restoreBatchButtons();
@@ -546,7 +478,9 @@ checkDeviceBeforeUse().then((allowed) => {
   sendToActiveTab({ type: "GET_STATUS" })
     .then((data) => {
       updateCounts(data.images, data.videos);
-      if (data.resolvingImages) {
+      if (data.error) {
+        setStatus(data.error);
+      } else if (data.resolvingImages) {
         setStatus("Resolving images...");
       } else if (data.running && (data.imageCandidates || 0) > 0) {
         setStatus(`Collecting links ${data.imageCandidates}`);
@@ -555,6 +489,6 @@ checkDeviceBeforeUse().then((allowed) => {
       }
     })
     .catch(() => {
-      setStatus("Open a Facebook page tab");
+      setStatus("Open a Facebook page or Instagram public profile (refresh the tab after updating)");
     });
-});
+})();

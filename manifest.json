@@ -1,28 +1,30 @@
 {
   "manifest_version": 3,
-  "name": "FB Media Scraper",
-  "version": "1.0.0",
-  "description": "Auto-scroll a Facebook page and extract image and video links.",
+  "name": "FB & Instagram Media Scraper",
+  "version": "1.1.0",
+  "description": "Collect Facebook media and Instagram profile images in resumable ZIP batches.",
   "permissions": [
     "activeTab",
     "downloads",
     "storage",
     "tabs",
-    "scripting",
-    "nativeMessaging"
+    "scripting"
   ],
   "host_permissions": [
     "https://facebook.com/*",
     "https://*.facebook.com/*",
     "https://fb.watch/*",
     "https://*.fbcdn.net/*",
-    "https://*.fbsbx.com/*"
+    "https://*.fbsbx.com/*",
+    "https://instagram.com/*",
+    "https://*.instagram.com/*",
+    "https://*.cdninstagram.com/*"
   ],
   "background": {
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "FB Media Scraper",
+    "default_title": "FB & Instagram Media Scraper",
     "default_popup": "popup.html"
   },
   "content_scripts": [
@@ -35,6 +37,17 @@
       "js": [
         "image_range.js",
         "content.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://instagram.com/*",
+        "https://*.instagram.com/*"
+      ],
+      "js": [
+        "image_range.js",
+        "instagram.js"
       ],
       "run_at": "document_idle"
     }

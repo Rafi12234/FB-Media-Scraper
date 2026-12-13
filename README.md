@@ -1,6 +1,6 @@
-# FB Media Scraper
+# FB & Instagram Media Scraper
 
-Facebook-only media scraper extension. It auto-scrolls a Facebook page, collects media links, and downloads selected images in resumable ZIP batches.
+Chrome extension for Facebook media and Instagram public-profile grid images. It auto-scrolls, collects links, and downloads selected images in resumable ZIP batches. No native host or device registration is required.
 
 ## Features
 - Auto-scroll scraping for images and videos
@@ -12,12 +12,15 @@ Facebook-only media scraper extension. It auto-scrolls a Facebook page, collects
 - Timestamped folder layout inside the ZIP
 
 ## Supported Sites
-This extension only  runs on Facebook domains:
+The extension runs on Facebook and Instagram:
 - https://facebook.com/*
 - https://*.facebook.com/*
 - https://fb.watch/*
 
-If you want all-web support, update `manifest.json` to match more sites and grant host permissions accordingly.
+- https://instagram.com/*
+- https://*.instagram.com/*
+
+Instagram and Facebook CDN permissions are used to download selected images.
 
 ## Install (Chrome)
 1. Open Chrome and go to `chrome://extensions`.
@@ -37,6 +40,16 @@ If you want all-web support, update `manifest.json` to match more sites and gran
 3. Click "Start" to begin scraping (auto-scrolls the page).
 4. Click "Stop" when you are done.
 5. Click "Download Media" to build and download the ZIP.
+
+## Instagram public profiles
+
+1. Open a public Instagram profile (main post grid, not the home feed or a Reel).
+2. Open the extension, keep Include images enabled, set the optional image range, and click Start.
+3. The extension scrolls from the top and collects the largest image URL advertised by each rendered post tile, deduplicated by post ID. Keep the profile tab open. Stop ends collection and prepares collected images.
+4. With automatic downloads enabled, selected images are queued as resumable ZIP batches; otherwise click Download Media Files or an individual Download / Resume batch button. The range is applied once, using options from Start.
+5. ZIPs are named `instagram_media_YYYYMMDD_HHMMSS.zip` (part suffixes for multiple batches). Image filenames include the profile name and discovery index.
+
+Instagram support is images-only. The grid normally exposes one cover per post, not every carousel slide, and can expose compressed previews instead of originals. Reel covers are skipped when identifiable and Exclude video thumbnails is enabled. Private, login-blocked or unavailable content is not a supported target; the extension does not bypass access restrictions or independently verify public/private status. Only collect content you are authorized to use and in accordance with platform terms. Instagram can change page structure or expire CDN URLs; reload and collect again if needed.
 
 ## Image ranges and interruption recovery
 
@@ -118,13 +131,13 @@ python download_media.py --input facebook_media.json --cookies cookies.txt
 Node.js 18+ can run the dependency-free regression tests:
 
 ```powershell
-node --test tests/image_range.test.js tests/resumable_batch.test.js
+node --test tests/*.test.js
 ```
 
-The tests cover inclusive range boundaries and a simulated interruption at image 230 followed by ZIP recovery. For full validation, test a real Facebook page and Chrome native messaging on your authorized Windows machine.
+The tests cover inclusive range boundaries and a simulated interruption at image 230 followed by ZIP recovery. For full validation, test real Facebook and public Instagram profiles in Chrome. Reload the unpacked extension and refresh existing tabs after updates.
 
 ## Disclaimer
-This tool is for personal use only. Make sure you comply with Facebook terms of service and local laws.
+This tool is for personal use only. Make sure you comply with Facebook and Instagram terms of service, copyright, permissions and local laws.
 
 ## License
 MIT

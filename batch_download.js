@@ -21,6 +21,7 @@ async function fetchImageWithRetry(url) {
       if (!response.ok) throw new Error("HTTP " + response.status);
       const blob = await response.blob();
       if (!blob.size) throw new Error("Empty image response");
+      if (blob.type && !blob.type.startsWith("image/") && blob.type !== "application/octet-stream") throw new Error("Response is not an image");
       return blob;
     } catch (err) {
       lastError = err;
@@ -87,7 +88,7 @@ async function runImageBatch(session, batchIndex) {
     if (!records.length) throw new Error("No images fetched. Retry the batch.");
     const partial = records.length < items.length;
     const normalZip = buildImageZipName(
-      "fb_media_" + session.timestamp, batchIndex, session.batchTotal || 1
+      (session.platform === "instagram" ? "instagram_media_" : "fb_media_") + session.timestamp, batchIndex, session.batchTotal || 1
     );
     const zipName = partial
       ? normalZip.replace(/\.zip$/i, "_partial_" + records.length + "images.zip")
@@ -155,7 +156,7 @@ async function savePartialBatch(sessionId, batchIndex) {
   const records = await readSavedImages(sessionId + ":" + batchIndex);
   if (!records.length) return { ok: false, message: "No recovered images to save yet" };
   const zipName = buildImageZipName(
-    "fb_media_" + session.timestamp, batchIndex, session.batchTotal || 1
+    (session.platform === "instagram" ? "instagram_media_" : "fb_media_") + session.timestamp, batchIndex, session.batchTotal || 1
   ).replace(/\.zip$/i, "_recovered_" + records.length + "images.zip");
   const result = await createAndDownloadZip(
     records.map((record) => ({ name: record.name, blob: record.blob })),
