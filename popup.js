@@ -17,7 +17,22 @@ const videoCountEl = document.getElementById("videoCount");
 const batchSectionEl = document.getElementById("batchSection");
 const batchListEl = document.getElementById("batchList");
 const batchButtons = new Map();
-let resetBusy=false, currentEpoch=null, uiRevision=0;
+let resetBusy=false, currentEpoch=null, uiRevision=0, globalActive=false;
+async function refreshGlobalStatus(){
+  const revision=uiRevision;
+  try{
+    const status=await chrome.runtime.sendMessage({type:'GET_GLOBAL_JOB_STATUS'});
+    if(resetBusy||revision!==uiRevision||!status?.ok)return;
+    globalActive=status.active;
+    if(!status.active)return;
+    const job=status.jobs[0],progress=status.progress;
+    if(job?.resolving)setStatus(`Background: ${job.pageTitle} — resolving ${job.cursor}/${job.total}`);
+    else if(progress?.type==='DOWNLOAD_PROGRESS'&&progress.stage==='download')setStatus(`Background download: ${progress.current}/${progress.total} images`);
+    else if(progress?.type==='DOWNLOAD_PROGRESS'&&progress.stage==='zip')setStatus('Background: creating ZIP...');
+    else setStatus(job?`Background: ${job.pageTitle} — ${job.completed}/${job.batchTotal} batches complete`:'Background download running');
+    restoreBatchButtons();
+  }catch(_){}
+}
 
 const fields = {
   maxScrolls: document.getElementById("maxScrolls"),
@@ -270,7 +285,7 @@ document.getElementById("resetBtn").addEventListener("click", async () => {
   try{
     const result=await chrome.runtime.sendMessage({type:"RESET_ALL_SCRAPES"});
     if(!result?.ok)throw new Error(result?.message || "Reset failed.");
-    currentEpoch=result.epoch;
+    currentEpoch=result.epoch;globalActive=false;
     updateCounts(0,0);clearBatchSection();setStatus("Idle — all scrape data cleared");
   }catch(err){setStatus(err.message);}
   finally{resetBusy=false;buttons.forEach(b=>b.disabled=false);}
@@ -398,6 +413,7 @@ document.getElementById("downloadMedia").addEventListener("click", async () => {
 chrome.runtime.onMessage.addListener((message) => {
   if(resetBusy || (message.epoch!=null && currentEpoch!=null && message.epoch!==currentEpoch))return;
   if (message.type === "SCRAPE_PROGRESS") {
+    if(globalActive && !message.running && !message.resolvingImages)return;
     updateCounts(message.images, message.videos);
     if (message.error) {
       setStatus(message.error);
@@ -494,13 +510,15 @@ chrome.runtime.onMessage.addListener((message) => {
 (function initialize() {
 
   loadOptions();
+  refreshGlobalStatus();
+  setInterval(refreshGlobalStatus,2000);
   chrome.runtime.sendMessage({type:"GET_SCRAPE_EPOCH"}).then(r=>{if(!resetBusy)currentEpoch=r.epoch;}).catch(()=>{});
   restoreBatchButtons();
 
   const revision=uiRevision;
   sendToActiveTab({ type: "GET_STATUS" })
     .then((data) => {
-      if(resetBusy || revision!==uiRevision)return;
+      if(resetBusy || revision!==uiRevision || globalActive)return;
       updateCounts(data.images, data.videos);
       if (data.error) {
         setStatus(data.error);
@@ -517,6 +535,6 @@ chrome.runtime.onMessage.addListener((message) => {
       }
     })
     .catch(() => {
-      setStatus("Open a Facebook page or Instagram public profile (refresh the tab after updating)");
+      if(!globalActive&&!resetBusy)setStatus("Open a Facebook page or Instagram public profile (refresh the tab after updating)");
     });
 })();

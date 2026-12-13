@@ -491,7 +491,9 @@ async function resolveFullSizeImages(generation) {
   if (generation!==state.generation || requestId!==state.resolveRequestId) return;
   for (const url of response.images || []) if (isLikelyImage(url)) state.images.add(url);
   if (response.ok===false) state.error=response.message || "Image resolution interrupted; check saved batches.";
-  state.resolvingImages=false; sendProgress();
+  state.resolvingImages=false;
+  if(response.queued)state.completion="Photo resolution queued in background";
+  sendProgress();
 }
 async function runScrape(generation) {
   let idle=0, step=0, lastHeight=-1;

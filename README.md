@@ -6,6 +6,10 @@ Chrome extension for Facebook media and Instagram public-profile grid images. It
 
 Both Facebook and Instagram count eligible visible photo tiles in discovery order, retain only the selected range, and stop scrolling at the upper bound. Earlier tiles must still be traversed because the websites lazy-load their grids. Facebook resolves only the retained photo links; the manual download button uses the saved batches without selecting the range twice. Keep the source tab open and Chrome running. Reset stops collections across both sites, cancels pending image jobs and active extension ZIP downloads, removes saved session metadata and deletes unsaved recovery checkpoints. Already completed ZIP files in Downloads are not deleted. Reset keeps your chosen settings; use Save partial ZIP before Reset if you want to preserve unfinished images. Start creates fresh in-memory results, but previously saved recoverable batches remain until Reset.
 
+## Version 1.4: tab-independent downloads
+
+Facebook photo resolution now stores selected links, per-photo progress and pending state in extension storage before processing. Both platforms use the same persistent image download queue, including manually started batches. The popup can be closed, and switching tabs or minimizing Chrome does not intentionally stop jobs. The popup queries global job status on any tab. A scoped keep-alive runs only during a worker task, and an alarm restores unfinished jobs after worker/browser restart. Image bytes remain checkpointed in IndexedDB until the ZIP is confirmed. Network/CDN or ZIP errors still pause a failed batch for manual recovery. Keep Chrome open and the PC awake for continuous processing; background grid scrolling itself may still be throttled. Chrome 120+ required. Videos retain their existing non-resumable download behavior.
+
 ## Features
 - Auto-scroll scraping for images and videos
 - Export scraped results as JSON or TXT

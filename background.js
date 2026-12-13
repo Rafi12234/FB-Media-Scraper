@@ -11,6 +11,14 @@ const activeBatchDownloads = new Set();
 let autoDownloadQueue = Promise.resolve();
 let resetEpoch=null, resetting=false;
 const activeZipDownloads=new Set();
+let lastJobProgress=null;
+let workerTasks=0;
+async function duringWorkerTask(fn){
+  workerTasks++;
+  const tick=()=>chrome.runtime.getPlatformInfo().catch(()=>{});
+  const timer=setInterval(tick,20000);tick();
+  try{return await fn();}finally{clearInterval(timer);workerTasks--;}
+}
 const isCurrentEpoch=epoch=>!resetting && epoch===resetEpoch;
 
 
@@ -22,6 +30,12 @@ function saveSessions() {
       pageTitle: session.pageTitle,
       platform: session.platform || "facebook",
       autoPending: Boolean(session.autoPending),
+      resolvePending: Boolean(session.resolvePending),
+      candidates: session.candidates || [],
+      resolveCursor: session.resolveCursor || 0,
+      sourceTabId: session.sourceTabId || null,
+      autoAfterResolve: Boolean(session.autoAfterResolve),
+      manualBatch: session.manualBatch || 0,
       imageBaseName: session.imageBaseName,
       timestamp: session.timestamp,
       batchTotal: session.batchTotal,
@@ -45,6 +59,12 @@ function loadSessions() {
           pageTitle: data.pageTitle,
           platform: data.platform || "facebook",
           autoPending: Boolean(data.autoPending),
+          resolvePending: Boolean(data.resolvePending),
+          candidates: data.candidates || [],
+          resolveCursor: data.resolveCursor || 0,
+          sourceTabId: data.sourceTabId || null,
+          autoAfterResolve: Boolean(data.autoAfterResolve),
+          manualBatch: data.manualBatch || 0,
           imageBaseName: data.imageBaseName,
           timestamp: data.timestamp,
           batchTotal: data.batchTotal,
@@ -195,6 +215,7 @@ async function buildZip(entries, onProgress) {
 
 function sendProgress(message) {
   if(resetting || (message.sessionId && !imageResolveSessions.has(message.sessionId)))return;
+  if(['DOWNLOAD_PROGRESS','DOWNLOAD_DONE','DOWNLOAD_ERROR','IMAGE_RESOLVE_PROGRESS'].includes(message.type))lastJobProgress={...message,epoch:resetEpoch};
   chrome.runtime.sendMessage({...message,epoch:resetEpoch}).catch(()=>{});
 }
 
@@ -598,6 +619,7 @@ function waitForTabComplete(tabId, timeoutMs) {
     };
 
     chrome.tabs.onUpdated.addListener(listener);
+    chrome.tabs.get(tabId).then(tab=>{if(tab.status==='complete'){cleanup();resolve(true);}}).catch(()=>{cleanup();resolve(false);});
 
     timeoutId = setTimeout(() => {
       cleanup();
@@ -863,128 +885,47 @@ async function resolveImageInTab(url) {
   }
 }
 
-async function resolveImagesSequential(urls, context) {
-  const resolved = new Set();
-  let skipped = 0;
-  const list = Array.isArray(urls) ? urls : [];
-  const batchSize = IMAGE_BATCH_SIZE;
-  const batchTotal = batchSize > 0 ? Math.ceil(list.length / batchSize) : 0;
-  const tabId = context && context.tabId ? context.tabId : null;
-  const sessionId = context && context.sessionId ? context.sessionId : "";
-
-  let batchIndex = 1;
-  let batchProcessed = 0;
-  let batchResolved = [];
-
-  for (let index = 0; index < list.length; index += 1) {
-    if (imageResolveCancel || !isCurrentEpoch(context.epoch) || !imageResolveSessions.has(sessionId)) break;
-    batchProcessed += 1;
-    const batchSizeTotal = Math.min(batchSize, list.length - (batchIndex - 1) * batchSize);
-    sendProgress({
-      type: "IMAGE_RESOLVE_PROGRESS",
-      current: index + 1,
-      total: list.length,
-      batchIndex,
-      batchTotal,
-      batchCurrent: batchProcessed,
-      batchSize: batchSizeTotal
-    });
-
-    const source = list[index];
-    const candidate = source && typeof source === "object"
-      ? source : { url: source, index: index + 1 };
-    let bestUrl='';
-    try {bestUrl=candidate.direct ? candidate.url : await resolveImageInTab(candidate.url);}catch(_){/* unavailable photo; continue */}
-    if (!isCurrentEpoch(context.epoch) || !imageResolveSessions.has(sessionId)) break;
-    if (bestUrl && !resolved.has(bestUrl)) {
-      resolved.add(bestUrl);
-      batchResolved.push({ url: bestUrl, index: candidate.index });
-    } else {
-      skipped += 1;
-    }
-
-    const isBatchEnd = batchProcessed >= batchSize || index === list.length - 1;
-    if (isBatchEnd) {
-      const resolvedBatch = batchResolved.slice();
-      const candidateCount = batchProcessed;
-
-      let session = null;
-      if (sessionId) {
-        session = imageResolveSessions.get(sessionId);
-        if (session) {
-          session.batches.set(batchIndex, resolvedBatch);
-          session.batchCandidates.set(batchIndex, candidateCount);
-        }
-      }
-
-      if (tabId && resolvedBatch.length > 0) {
-        try {
-          await chrome.tabs.sendMessage(tabId, {
-            type: "IMAGE_RESOLVE_BATCH",
-            sessionId,
-            batchIndex,
-            batchTotal,
-            images: resolvedBatch.map((item) => item.url)
-          });
-        } catch (err) {
-          // ignore
-        }
-      }
-
-      if (!isCurrentEpoch(context.epoch) || !imageResolveSessions.has(sessionId)) break;
+// Persist the selected Facebook photo list and resolution cursor, independently
+// of the original tab or popup. Each resolved item is checkpointed before advancing.
+async function resolvePersistedSession(session) {
+  if (session.resolving || session.canceled || !session.resolvePending) return;
+  session.resolving=true;
+  const epoch=resetEpoch, valid=()=>isCurrentEpoch(epoch)&&!session.canceled&&imageResolveSessions.get(session.sessionId)===session;
+  try {
+    const resolved=new Set([...session.batches.values()].flat().map(x=>x.url));
+    while(valid() && session.resolveCursor<session.candidates.length) {
+      const pos=session.resolveCursor, candidate=session.candidates[pos], batchIndex=Math.floor(pos/IMAGE_BATCH_SIZE)+1;
+      sendProgress({type:"IMAGE_RESOLVE_PROGRESS",sessionId:session.sessionId,current:pos+1,total:session.candidates.length,batchIndex,batchTotal:session.batchTotal,batchCurrent:pos%IMAGE_BATCH_SIZE+1,batchSize:Math.min(IMAGE_BATCH_SIZE,session.candidates.length-(batchIndex-1)*IMAGE_BATCH_SIZE)});
+      let url="";
+      try {url=candidate.direct?candidate.url:await resolveImageInTab(candidate.url);}catch(_){}
+      if(!valid())return;
+      if(!session.batches.has(batchIndex))session.batches.set(batchIndex,[]);
+      if(url&&!resolved.has(url)){resolved.add(url);session.batches.get(batchIndex).push({url,index:candidate.index});}
+      session.resolveCursor=pos+1;
+      session.batchCandidates.set(batchIndex,pos%IMAGE_BATCH_SIZE+1);
       await saveSessions();
-      if (!isCurrentEpoch(context.epoch)) break;
-
-      sendProgress({
-        type: "IMAGE_BATCH_READY",
-        sessionId,
-        batchIndex,
-        batchTotal,
-        resolvedCount: resolvedBatch.length,
-        candidateCount,
-        pageTitle: session ? session.pageTitle : "",
-        imageBaseName: session ? session.imageBaseName : "",
-        timestamp: session ? session.timestamp : ""
-      });
-
-      if (session && context.autoDownload && resolvedBatch.length) {
-        // Serialized auto downloads; range selection already happened in content.js.
-        const readyBatchIndex = batchIndex;
-        autoDownloadQueue = autoDownloadQueue.then(async () => {
-          if (session.canceled || !isCurrentEpoch(context.epoch) || session.autoDownloadPaused ||
-            session.downloadedBatches.has(readyBatchIndex) ||
-            activeBatchDownloads.has(session.sessionId + ":" + readyBatchIndex)) return;
-          const outcome = await runImageBatch(session, readyBatchIndex);
-          if(session.canceled || !isCurrentEpoch(context.epoch))return;
-          if (!outcome.ok) {
-            session.autoDownloadPaused = true;
-            sendProgress({
-              type: "DOWNLOAD_ERROR",
-              message: "Auto download paused. Use Resume or Save partial ZIP."
-            });
-          }
-        }).catch((error) => sendProgress({
-          type: "DOWNLOAD_ERROR", message: error.message || "Auto download interrupted"
-        }));
-      }
-      batchIndex += 1;
-      batchProcessed = 0;
-      batchResolved = [];
     }
-  }
-
-  if (isCurrentEpoch(context.epoch)) sendProgress({
-    type: "IMAGE_RESOLVE_PROGRESS",
-    current: list.length,
-    total: list.length,
-    done: true,
-    batchIndex: batchTotal,
-    batchTotal,
-    batchCurrent: 0,
-    batchSize
-  });
-
-  return { images: Array.from(resolved), skipped };
+    if(!valid())return;
+    session.resolvePending=false;
+    session.autoPending=session.autoAfterResolve;
+    session.candidates=[];
+    await saveSessions();
+    if(!valid())return;
+    for(const [batchIndex,items] of session.batches){
+      if(!items.length)continue;
+      sendProgress({type:"IMAGE_BATCH_READY",sessionId:session.sessionId,batchIndex,batchTotal:session.batchTotal,resolvedCount:items.length,pageTitle:session.pageTitle});
+      if(session.sourceTabId)chrome.tabs.sendMessage(session.sourceTabId,{type:"IMAGE_RESOLVE_BATCH",sessionId:session.sessionId,batchIndex,images:items.map(x=>x.url)}).catch(()=>{});
+    }
+    sendProgress({type:"IMAGE_RESOLVE_PROGRESS",sessionId:session.sessionId,current:session.resolveCursor,total:session.resolveCursor,done:true});
+    if(session.autoPending)await queueInstagramBatches(session);
+  }catch(err){
+    if(valid())sendProgress({type:"DOWNLOAD_ERROR",sessionId:session.sessionId,message:"Photo resolution interrupted; saved progress will resume. "+err.message});
+  }finally{session.resolving=false;}
+}
+function kickResolution(session){
+  if(session.resolving||session.canceled||!session.resolvePending)return;
+  // No popup/content-script message channel is held open for the whole job.
+  duringWorkerTask(()=>resolvePersistedSession(session)).catch(()=>{});
 }
 
 async function downloadMedia(payload) {
@@ -1130,49 +1071,22 @@ async function downloadMedia(payload) {
 }
 
 
-async function handleResolveImagesMessage(message, sender, sendResponse) {
+async function handleResolveImagesMessage(message,sender,sendResponse){
   await sessionsReady;
   if(!isCurrentEpoch(message.epoch)){sendResponse({ok:false,message:"Collection reset."});return;}
-  if (imageResolveInProgress) {
-    sendResponse({ ok: false, message: "Image resolve already running" });
-    return;
-  }
-
-  const sessionId = String(message.sessionId || `${Date.now()}_${Math.floor(Math.random() * 1000000)}`);
-  const pageTitle = sanitizeBaseName(message.pageTitle || "");
-  const imageBaseName = pageTitle || "image";
-  const timestamp = formatTimestamp(new Date());
-  const urls = Array.isArray(message.urls) ? message.urls : [];
-  const batchTotal = IMAGE_BATCH_SIZE > 0 ? Math.ceil(urls.length / IMAGE_BATCH_SIZE) : 0;
-
-  imageResolveSessions.set(sessionId, {
-    sessionId,
-    pageTitle,
-    imageBaseName,
-    timestamp,
-    batchTotal,
-    batches: new Map(),
-    batchCandidates: new Map(),
-    downloadedBatches: new Set()
-  });
-
-  imageResolveInProgress = true;
-  resolveOwner=sessionId;
-  imageResolveCancel = false;
-  resolveImagesSequential(urls, {
-    sessionId,
-    tabId: sender && sender.tab ? sender.tab.id : null,
-    epoch:message.epoch, autoDownload: Boolean(message.autoDownloadImages)
-  })
-    .then((result) => {
-      const canceled = imageResolveCancel || !isCurrentEpoch(message.epoch);
-      if(resolveOwner===sessionId){imageResolveInProgress=false;resolveOwner=null;imageResolveCancel=false;}
-      sendResponse({ ok: true, images: result.images || [], skipped: result.skipped || 0, canceled });
-    })
-    .catch(() => {
-      if(resolveOwner===sessionId){imageResolveInProgress=false;resolveOwner=null;imageResolveCancel=false;}
-      sendResponse({ ok: false, images: [], skipped: 0 });
-    });
+  const sessionId=String(message.sessionId || "");
+  const candidates=(Array.isArray(message.urls)?message.urls:[]).filter(item=>item&&Number.isSafeInteger(item.index)&&item.index>0&&typeof item.url==="string");
+  if(!sessionId||!candidates.length){sendResponse({ok:false,message:"No selected photo links."});return;}
+  if(imageResolveSessions.has(sessionId)){sendResponse({ok:true,queued:true,images:[]});return;}
+  const pageTitle=sanitizeBaseName(message.pageTitle||"");
+  const session={sessionId,platform:"facebook",pageTitle,imageBaseName:pageTitle||"image",timestamp:formatTimestamp(new Date()),batchTotal:Math.ceil(candidates.length/IMAGE_BATCH_SIZE),batches:new Map(),batchCandidates:new Map(),downloadedBatches:new Set(),candidates,resolveCursor:0,resolvePending:true,sourceTabId:sender.tab?.id||null,autoAfterResolve:Boolean(message.autoDownloadImages)};
+  imageResolveSessions.set(sessionId,session);
+  try{
+    await saveSessions();await ensureJobAlarm();
+    if(!isCurrentEpoch(message.epoch))throw new Error("Collection reset.");
+    sendResponse({ok:true,queued:true,images:[]});
+    kickResolution(session);
+  }catch(err){if(imageResolveSessions.get(sessionId)===session)imageResolveSessions.delete(sessionId);sendResponse({ok:false,message:err.message});}
 }
 
 async function handleDownloadImageBatchMessage(message, sendResponse) {
@@ -1192,9 +1106,9 @@ async function handleDownloadImageBatchMessage(message, sendResponse) {
     sendResponse({ ok: false, message: "Batch already running" });
     return;
   }
-  // Return promptly to the popup; the worker checkpoints in the background.
-  runImageBatch(session, batchIndex);
-  sendResponse({ ok: true });
+  if(session.resolvePending){sendResponse({ok:false,message:'Wait for photo resolution to finish.'});return;}
+  await queueInstagramBatches(session,batchIndex);
+  sendResponse({ok:true});
 }
 
 function instagramSenderProfile(sender) {
@@ -1204,43 +1118,52 @@ function instagramSenderProfile(sender) {
   } catch (_) { return ""; }
 }
 const IG_ALARM="instagram-pending-downloads";
-async function queueInstagramBatches(session) {
-  if (session.directQueued || session.canceled || resetting) return;
+async function ensureJobAlarm(){
+  if(!await chrome.alarms.get(IG_ALARM))await chrome.alarms.create(IG_ALARM,{periodInMinutes:0.5});
+}
+async function queueInstagramBatches(session,onlyBatch=0) {
+  if(session.directQueued||session.canceled||resetting||session.resolvePending)return;
   session.directQueued=true;
-  try {
-    if (!await chrome.alarms.get(IG_ALARM)) await chrome.alarms.create(IG_ALARM,{periodInMinutes:1});
-    if(session.canceled || resetting){session.directQueued=false;return;}
-    session.autoPending=true;
-    await saveSessions();
-  } catch(err) { session.directQueued=false; throw err; }
-  autoDownloadQueue=autoDownloadQueue.then(async()=>{
-    for (const [index,items] of session.batches) {
-      if(session.canceled || resetting)return;
-      if (!items.length || session.downloadedBatches.has(index)) continue;
-      if (activeBatchDownloads.has(session.sessionId+":"+index)) return;
+  try{
+    if(session.canceled||resetting){session.directQueued=false;return;}
+    session.autoPending=true;session.manualBatch=onlyBatch;
+    await saveSessions();await ensureJobAlarm();
+  }catch(err){session.directQueued=false;throw err;}
+  autoDownloadQueue=autoDownloadQueue.then(()=>duringWorkerTask(async()=>{
+    for(const [index,items] of session.batches){
+      if(session.canceled||resetting)return;
+      if((session.manualBatch&&session.manualBatch!==index)||!items.length||session.downloadedBatches.has(index))continue;
+      if(activeBatchDownloads.has(session.sessionId+":"+index))return;
       const result=await runImageBatch(session,index);
-      if(session.canceled || resetting)return;
-      if (!result.ok) {
-        session.autoPending=false;
-        await saveSessions();
-        sendProgress({type:"DOWNLOAD_ERROR",message:"Instagram download paused. Resume the batch or save a partial ZIP."});
-        return;
+      if(session.canceled||resetting)return;
+      if(!result.ok){
+        session.autoPending=false;session.manualBatch=0;await saveSessions();
+        sendProgress({type:"DOWNLOAD_ERROR",sessionId:session.sessionId,message:"Download paused after an image or ZIP error. Cached files are safe; Resume or Save partial ZIP."});return;
       }
     }
-    session.autoPending=false;
-    await saveSessions();
-  }).catch(err=>sendProgress({type:"DOWNLOAD_ERROR",message:err.message})).finally(()=>{session.directQueued=false;});
+    session.autoPending=false;session.manualBatch=0;await saveSessions();
+  })).catch(err=>{if(!session.canceled)sendProgress({type:"DOWNLOAD_ERROR",sessionId:session.sessionId,message:err.message});}).finally(()=>{session.directQueued=false;});
 }
-async function restoreInstagramQueue() {
+async function restoreInstagramQueue(){
   await sessionsReady;
-  const pending=[...imageResolveSessions.values()].filter(s=>s.autoPending);
-  if (!pending.length) { await chrome.alarms.clear(IG_ALARM); return; }
-  for (const session of pending) await queueInstagramBatches(session);
+  if(resetting)return;
+  const pending=[...imageResolveSessions.values()].filter(s=>s.autoPending||s.resolvePending);
+  if(!pending.length)return; // The lightweight alarm may wake the worker, but never keeps it alive.
+  for(const session of pending){
+    if(session.resolvePending)kickResolution(session);
+    else if(session.autoPending)await queueInstagramBatches(session,session.manualBatch||0);
+  }
 }
 chrome.alarms.onAlarm.addListener(alarm=>{if(alarm.name===IG_ALARM)restoreInstagramQueue().catch(()=>{});});
 chrome.runtime.onStartup.addListener(()=>{restoreInstagramQueue().catch(()=>{});});
 chrome.runtime.onInstalled.addListener(()=>{restoreInstagramQueue().catch(()=>{});});
+sessionsReady.then(()=>restoreInstagramQueue()).catch(()=>{});
 
+async function globalJobStatus(){
+  await sessionsReady;
+  const jobs=[...imageResolveSessions.values()].filter(s=>!s.canceled&&(s.autoPending||s.resolvePending||s.directQueued||s.resolving));
+  return {ok:true,epoch:resetEpoch,active:jobs.length>0||activeBatchDownloads.size>0||downloadInProgress,jobs:jobs.map(s=>({pageTitle:s.pageTitle,platform:s.platform,resolving:!!s.resolvePending,cursor:s.resolveCursor||0,total:s.candidates?.length||0,batchTotal:s.batchTotal,completed:s.downloadedBatches.size})),progress:lastJobProgress};
+}
 const IG_LEASE_PREFIX="igTabLease:";
 async function releaseInstagramTab(tabId,sessionId) {
   const key=IG_LEASE_PREFIX+tabId, record=(await chrome.storage.session.get(key))[key];
@@ -1302,7 +1225,7 @@ async function resetAllScrapes() {
   imageResolveInProgress=false;resolveOwner=null;downloadInProgress=false;mediaOwner=null;
   autoDownloadQueue=Promise.resolve();
   for(const session of imageResolveSessions.values()){session.canceled=true;session.autoPending=false;}
-  imageResolveSessions.clear();
+  imageResolveSessions.clear();lastJobProgress=null;
   try {
     await saveSessions();
     await chrome.alarms.clear(IG_ALARM);
@@ -1318,6 +1241,7 @@ async function resetAllScrapes() {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !message.type) return;
   const respond = promise => { Promise.resolve(promise).then(sendResponse).catch(err => sendResponse({ ok: false, message: err.message })); return true; };
+  if(message.type==="GET_GLOBAL_JOB_STATUS")return respond(globalJobStatus());
   if(message.type==="RESET_ALL_SCRAPES")return respond(resetAllScrapes());
   if(message.type==="GET_SCRAPE_EPOCH")return respond(sessionsReady.then(()=>({ok:!resetting,epoch:resetEpoch})));
   if (message.type === "IG_TAB_BEGIN") return respond(beginInstagramTab(message,sender));
@@ -1337,7 +1261,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message.type === "CANCEL_RESOLVE_IMAGES") { imageResolveCancel = true; sendResponse({ ok: true }); return; }
   if (message.type === "GET_BATCH_STATUS") return respond(listBatchStatuses().then(batches => ({ ok: !resetting, batches: resetting?[]:batches, epoch:resetEpoch })));
-  if (message.type === "SAVE_PARTIAL_BATCH") return respond(savePartialBatch(String(message.sessionId || ""), Number(message.batchIndex) || 0));
+  if (message.type === "SAVE_PARTIAL_BATCH") return respond(duringWorkerTask(()=>savePartialBatch(String(message.sessionId || ""), Number(message.batchIndex) || 0)));
   if (message.type === "DOWNLOAD_IMAGE_BATCH") {
     handleDownloadImageBatchMessage(message, sendResponse).catch(err => sendResponse({ ok: false, message: err.message })); return true;
   }
@@ -1346,11 +1270,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if(!isCurrentEpoch(message.epoch))throw new Error("Collection reset.");
     const session=imageResolveSessions.get(message.sessionId);
     if(!session)throw new Error("No image batches available.");
+    if(session.resolvePending)throw new Error("Photo resolution is still running.");
     await queueInstagramBatches(session);return {ok:true};
   })());
   if (message.type === "DOWNLOAD_MEDIA") {
     if(!isCurrentEpoch(message.payload?.epoch)){sendResponse({ok:false,message:"Collection reset."});return;}
     if (downloadInProgress) { sendResponse({ ok: false, message: "Download already running" }); return; }
-    downloadMedia(message.payload || {}); sendResponse({ ok: true });
+    duringWorkerTask(()=>downloadMedia(message.payload || {})).catch(()=>{}); sendResponse({ ok: true });
   }
 });
