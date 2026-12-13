@@ -16,6 +16,7 @@ function saveSessions() {
       sessionId: session.sessionId,
       pageTitle: session.pageTitle,
       platform: session.platform || "facebook",
+      autoPending: Boolean(session.autoPending),
       imageBaseName: session.imageBaseName,
       timestamp: session.timestamp,
       batchTotal: session.batchTotal,
@@ -37,6 +38,7 @@ function loadSessions() {
           sessionId: data.sessionId,
           pageTitle: data.pageTitle,
           platform: data.platform || "facebook",
+          autoPending: Boolean(data.autoPending),
           imageBaseName: data.imageBaseName,
           timestamp: data.timestamp,
           batchTotal: data.batchTotal,
@@ -186,7 +188,7 @@ async function buildZip(entries, onProgress) {
 }
 
 function sendProgress(message) {
-  chrome.runtime.sendMessage(message);
+  chrome.runtime.sendMessage(message).catch(()=>{});
 }
 
 async function createAndDownloadZip(entries, zipName, progressInfo) {
@@ -1172,17 +1174,59 @@ function instagramSenderProfile(sender) {
     return u.protocol === "https:" && ["instagram.com","www.instagram.com","m.instagram.com"].includes(u.hostname) && /^\/[A-Za-z0-9._]{1,30}\/?$/.test(u.pathname) ? u.pathname.split("/").filter(Boolean)[0].toLowerCase() : "";
   } catch (_) { return ""; }
 }
-function queueInstagramBatches(session) {
+const IG_ALARM="instagram-pending-downloads";
+async function queueInstagramBatches(session) {
   if (session.directQueued) return;
-  session.directQueued = true;
-  autoDownloadQueue = autoDownloadQueue.then(async () => {
-    for (const [index, items] of session.batches) {
-      if (!items.length || session.downloadedBatches.has(index) || activeBatchDownloads.has(session.sessionId + ":" + index)) continue;
-      const result = await runImageBatch(session, index);
-      if (!result.ok) { sendProgress({ type: "DOWNLOAD_ERROR", message: "Instagram download paused. Resume the batch or save a partial ZIP." }); break; }
+  session.directQueued=true;
+  try {
+    if (!await chrome.alarms.get(IG_ALARM)) await chrome.alarms.create(IG_ALARM,{periodInMinutes:1});
+    session.autoPending=true;
+    await saveSessions();
+  } catch(err) { session.directQueued=false; throw err; }
+  autoDownloadQueue=autoDownloadQueue.then(async()=>{
+    for (const [index,items] of session.batches) {
+      if (!items.length || session.downloadedBatches.has(index)) continue;
+      if (activeBatchDownloads.has(session.sessionId+":"+index)) return;
+      const result=await runImageBatch(session,index);
+      if (!result.ok) {
+        session.autoPending=false;
+        await saveSessions();
+        sendProgress({type:"DOWNLOAD_ERROR",message:"Instagram download paused. Resume the batch or save a partial ZIP."});
+        return;
+      }
     }
-  }).catch(err => sendProgress({ type: "DOWNLOAD_ERROR", message: err.message })).finally(() => { session.directQueued = false; });
+    session.autoPending=false;
+    await saveSessions();
+  }).catch(err=>sendProgress({type:"DOWNLOAD_ERROR",message:err.message})).finally(()=>{session.directQueued=false;});
 }
+async function restoreInstagramQueue() {
+  await sessionsReady;
+  const pending=[...imageResolveSessions.values()].filter(s=>s.platform==="instagram" && s.autoPending);
+  if (!pending.length) { await chrome.alarms.clear(IG_ALARM); return; }
+  for (const session of pending) await queueInstagramBatches(session);
+}
+chrome.alarms.onAlarm.addListener(alarm=>{if(alarm.name===IG_ALARM)restoreInstagramQueue().catch(()=>{});});
+chrome.runtime.onStartup.addListener(()=>{restoreInstagramQueue().catch(()=>{});});
+chrome.runtime.onInstalled.addListener(()=>{restoreInstagramQueue().catch(()=>{});});
+
+const IG_LEASE_PREFIX="igTabLease:";
+async function releaseInstagramTab(tabId,sessionId) {
+  const key=IG_LEASE_PREFIX+tabId, record=(await chrome.storage.session.get(key))[key];
+  if (!record || (sessionId && record.sessionId!==sessionId)) return;
+  await chrome.storage.session.remove(key);
+  if(record.autoDiscardable)await chrome.tabs.update(tabId,{autoDiscardable:true}).catch(()=>{});
+}
+async function beginInstagramTab(message,sender) {
+  if (!instagramSenderProfile(sender) || !sender.tab?.id) throw new Error("Invalid Instagram source tab");
+  const tabId=sender.tab.id,key=IG_LEASE_PREFIX+tabId;
+  const prior=(await chrome.storage.session.get(key))[key],tab=await chrome.tabs.get(tabId);
+  await chrome.storage.session.set({[key]:{sessionId:message.sessionId,autoDiscardable:prior?prior.autoDiscardable:tab.autoDiscardable!==false}});
+  try { await chrome.tabs.update(tabId,{autoDiscardable:false}); }
+  catch(err){await releaseInstagramTab(tabId,message.sessionId);throw err;}
+  return {ok:true};
+}
+chrome.tabs.onUpdated.addListener((tabId,changeInfo)=>{if(changeInfo.status==="loading")releaseInstagramTab(tabId).catch(()=>{});});
+chrome.tabs.onRemoved.addListener(tabId=>{chrome.storage.session.remove(IG_LEASE_PREFIX+tabId).catch(()=>{});});
 async function prepareInstagramImages(message, sender) {
   await sessionsReady;
   const profile = instagramSenderProfile(sender);
@@ -1190,6 +1234,7 @@ async function prepareInstagramImages(message, sender) {
   if (imageResolveSessions.has(message.sessionId)) {
     const existing = imageResolveSessions.get(message.sessionId);
     if (existing.platform !== "instagram" || existing.pageTitle !== profile) throw new Error("Invalid Instagram session.");
+    if (message.autoDownload) await queueInstagramBatches(existing);
     return { ok: true };
   }
   const seen = new Set();
@@ -1206,19 +1251,21 @@ async function prepareInstagramImages(message, sender) {
   imageResolveSessions.set(session.sessionId, session);
   try { await saveSessions(); } catch (err) { imageResolveSessions.delete(session.sessionId); throw err; }
   for (const [batchIndex, batch] of session.batches) sendProgress({ type: "IMAGE_BATCH_READY", sessionId: session.sessionId, batchIndex, batchTotal: session.batchTotal, resolvedCount: batch.length, pageTitle: profile });
-  if (message.autoDownload) queueInstagramBatches(session);
+  if (message.autoDownload) await queueInstagramBatches(session);
   return { ok: true };
 }
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !message.type) return;
   const respond = promise => { Promise.resolve(promise).then(sendResponse).catch(err => sendResponse({ ok: false, message: err.message })); return true; };
+  if (message.type === "IG_TAB_BEGIN") return respond(beginInstagramTab(message,sender));
+  if (message.type === "IG_TAB_END") return respond(releaseInstagramTab(sender.tab?.id,message.sessionId).then(()=>({ok:true})));
   if (message.type === "PREPARE_INSTAGRAM_IMAGES") return respond(prepareInstagramImages(message, sender));
   if (message.type === "START_INSTAGRAM_BATCHES") return respond((async () => {
     await sessionsReady;
     const session = imageResolveSessions.get(message.sessionId);
     if (!session || session.platform !== "instagram" || session.pageTitle !== instagramSenderProfile(sender)) throw new Error("Instagram batch not found.");
     if (session.downloadedBatches.size === session.batchTotal) return { ok: true, message: "All selected image batches already downloaded." };
-    queueInstagramBatches(session);
+    await queueInstagramBatches(session);
     return { ok: true, message: "Instagram image download queued." };
   })());
   if (message.type === "RESOLVE_IMAGES") {

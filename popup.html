@@ -17,8 +17,8 @@
 
       <div class="options">
         <label>
-          Max scrolls
-          <input type="number" id="maxScrolls" min="1" step="1" />
+          Max scrolls (optional)
+          <input type="number" id="maxScrolls" min="0" step="1" placeholder="Until end" />
         </label>
         <label>
           Idle rounds
@@ -36,7 +36,7 @@
           Image To # (optional)
           <input type="number" id="imageTo" min="1" step="1" placeholder="All" />
         </label>
-        <p class="range-note">1-based inclusive range; blank To = all. Collects links first, then selects.</p>
+        <p class="range-note">Inclusive range. Instagram counts earlier tiles without collecting URLs and stops at To. Blank To and Max scrolls = until the end.</p>
       </div>
 
       <div class="toggles">

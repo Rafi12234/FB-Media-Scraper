@@ -1,5 +1,5 @@
 const defaultOptions = {
-  maxScrolls: 200,
+  maxScrolls: 0,
   idleLimit: 5,
   delayMs: 1200,
   includeImages: true,
@@ -135,7 +135,7 @@ function readOptions() {
     imageFrom: range.from,
     imageTo: range.to,
     autoDownloadImages: fields.autoDownloadImages.checked,
-    maxScrolls: Number(fields.maxScrolls.value) || defaultOptions.maxScrolls,
+    maxScrolls: Math.max(0, Math.floor(Number(fields.maxScrolls.value) || 0)),
     idleLimit: Number(fields.idleLimit.value) || defaultOptions.idleLimit,
     delayMs: Number(fields.delayMs.value) || defaultOptions.delayMs,
     includeImages: fields.includeImages.checked,
@@ -146,7 +146,7 @@ function readOptions() {
 }
 
 function applyOptions(options) {
-  fields.maxScrolls.value = options.maxScrolls;
+  fields.maxScrolls.value = options.maxScrolls || "";
   fields.idleLimit.value = options.idleLimit;
   fields.delayMs.value = options.delayMs;
   fields.imageFrom.value = options.imageFrom;
@@ -386,6 +386,10 @@ chrome.runtime.onMessage.addListener((message) => {
       setStatus(message.error);
     } else if (message.resolvingImages) {
       setStatus("Resolving images...");
+    } else if (message.platform === "instagram" && message.running) {
+      setStatus(`Scanning ${message.imageCandidates || 0}${message.rangeTo ? "/" + message.rangeTo : ""} • ${message.images || 0} selected`);
+    } else if (message.platform === "instagram" && message.completion) {
+      setStatus(message.completion);
     } else if (message.running && (message.imageCandidates || 0) > 0) {
       setStatus(`Collecting links ${message.imageCandidates}`);
     } else {
@@ -482,7 +486,11 @@ chrome.runtime.onMessage.addListener((message) => {
         setStatus(data.error);
       } else if (data.resolvingImages) {
         setStatus("Resolving images...");
-      } else if (data.running && (data.imageCandidates || 0) > 0) {
+      } else if (data.platform === "instagram" && data.running) {
+      setStatus(`Scanning ${data.imageCandidates || 0}${data.rangeTo ? "/" + data.rangeTo : ""} • ${data.images || 0} selected`);
+    } else if (data.platform === "instagram" && data.completion) {
+      setStatus(data.completion);
+    } else if (data.running && (data.imageCandidates || 0) > 0) {
         setStatus(`Collecting links ${data.imageCandidates}`);
       } else {
         setStatus(data.running ? "Running" : "Idle");

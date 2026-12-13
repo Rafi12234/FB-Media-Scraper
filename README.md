@@ -43,6 +43,14 @@ Instagram and Facebook CDN permissions are used to download selected images.
 
 ## Instagram public profiles
 
+### Version 1.2: range and background behavior
+
+- Set From 50 and To 130 to count past 49 earlier tiles without extracting their URLs, collect up to 81 images and stop at 130. Instagram's lazy-loaded grid must still be scrolled through earlier tiles. Numbering follows eligible tile discovery order, not the actual upload date.
+- Leave Max scrolls and To blank (or Max scrolls at 0) to scroll until the bottom and configured idle rounds confirm no growth. Enable Auto-download image batches for automatic ZIP download at range/end/Stop. Each batch contains up to 300 images.
+- Minimize Chrome or switch tabs; keep Chrome running, the source profile tab open and the PC awake. The source tab is marked non-discardable during collection, but Chrome can still throttle or freeze it. The extension restores the tab's prior discard setting on completion.
+- Pending automatic downloads are stored and can restart after worker or Chrome restart using alarms. Actual fetch failures pause the queue; use Download / Resume or Save partial ZIP. Successfully fetched images are checkpointed before ZIP creation. Closing Chrome mid-collection before download preparation may lose in-memory collection. A crash after ZIP completion but before its checkpoint is saved may create a duplicate ZIP on resume.
+
+
 1. Open a public Instagram profile (main post grid, not the home feed or a Reel).
 2. Open the extension, keep Include images enabled, set the optional image range, and click Start.
 3. The extension scrolls from the top and collects the largest image URL advertised by each rendered post tile, deduplicated by post ID. Keep the profile tab open. Stop ends collection and prepares collected images.
@@ -101,7 +109,7 @@ python download_media.py --input facebook_media.json --cookies cookies.txt
 ```
 
 ## Settings
-- Max scrolls: how many auto-scroll steps to run
+- Max scrolls: optional maximum; blank or 0 means no cap
 - Idle limit: stop when no new content loads
 - Delay: wait time between scrolls
 - Image From / To: choose which image links to download (To blank = all remaining)
