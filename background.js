@@ -7,6 +7,9 @@ let batchDownloadInProgress = false;
 const imageResolveSessions = new Map();
 const activeBatchDownloads = new Set();
 let autoDownloadQueue = Promise.resolve();
+let resetEpoch=null, resetting=false;
+const activeZipDownloads=new Set();
+const isCurrentEpoch=epoch=>!resetting && epoch===resetEpoch;
 
 
 function saveSessions() {
@@ -25,12 +28,13 @@ function saveSessions() {
       downloadedBatches: Array.from(session.downloadedBatches)
     };
   });
-  return chrome.storage.local.set({ imageResolveSessions: sessionsData });
+  return chrome.storage.local.set({ imageResolveSessions: sessionsData, resetEpoch });
 }
 
 function loadSessions() {
   return new Promise((resolve) => {
-    chrome.storage.local.get(['imageResolveSessions'], (result) => {
+    chrome.storage.local.get(['imageResolveSessions','resetEpoch'], (result) => {
+      resetEpoch=result.resetEpoch || 'initial';
       const sessionsData = result.imageResolveSessions || {};
       Object.keys(sessionsData).forEach((key) => {
         const data = sessionsData[key];
@@ -188,10 +192,12 @@ async function buildZip(entries, onProgress) {
 }
 
 function sendProgress(message) {
-  chrome.runtime.sendMessage(message).catch(()=>{});
+  if(resetting || (message.sessionId && !imageResolveSessions.has(message.sessionId)))return;
+  chrome.runtime.sendMessage({...message,epoch:resetEpoch}).catch(()=>{});
 }
 
-async function createAndDownloadZip(entries, zipName, progressInfo) {
+async function createAndDownloadZip(entries, zipName, progressInfo, canceled=()=>false) {
+  if(resetting || canceled())return null;
   if (!entries.length) return { saved: 0, bytes: 0 };
 
   const zipProgress = Object.assign({}, progressInfo || {});
@@ -226,6 +232,7 @@ async function createAndDownloadZip(entries, zipName, progressInfo) {
     return null;
   }
 
+  if(resetting || canceled())return null;
   let zipUrl = "";
   let revokeUrl = false;
   try {
@@ -244,7 +251,8 @@ async function createAndDownloadZip(entries, zipName, progressInfo) {
   }
 
   try {
-    await downloadFile(zipUrl, zipName);
+    if(resetting || canceled())return null;
+    await downloadFile(zipUrl, zipName, canceled);
   } catch (err) {
     sendProgress({
       type: "DOWNLOAD_ERROR",
@@ -502,7 +510,7 @@ async function verifyVideoUrl(url) {
   }
 }
 
-function downloadFile(url, fileName) {
+function downloadFile(url, fileName, canceled=()=>false) {
   return new Promise((resolve, reject) => {
     let downloadId = null;
     let finished = false;
@@ -510,6 +518,7 @@ function downloadFile(url, fileName) {
       if (finished) return;
       finished = true;
       clearTimeout(timeout);
+      if(downloadId!==null)activeZipDownloads.delete(downloadId);
       chrome.downloads.onChanged.removeListener(onChanged);
       err ? reject(err) : resolve(downloadId);
     }
@@ -527,6 +536,8 @@ function downloadFile(url, fileName) {
         return;
       }
       downloadId = id;
+      if(resetting || canceled()){chrome.downloads.cancel(id).catch(()=>{});finish(new Error("Reset"));return;}
+      activeZipDownloads.add(id);
       // Small ZIPs can finish before the listener sees their completion event.
       chrome.downloads.search({ id }, (items) => {
         if (chrome.runtime.lastError || !items || !items.length) return;
@@ -862,7 +873,7 @@ async function resolveImagesSequential(urls, context) {
   let batchResolved = [];
 
   for (let index = 0; index < list.length; index += 1) {
-    if (imageResolveCancel) break;
+    if (imageResolveCancel || !isCurrentEpoch(context.epoch) || !imageResolveSessions.has(sessionId)) break;
     batchProcessed += 1;
     const batchSizeTotal = Math.min(batchSize, list.length - (batchIndex - 1) * batchSize);
     sendProgress({
@@ -878,7 +889,8 @@ async function resolveImagesSequential(urls, context) {
     const source = list[index];
     const candidate = source && typeof source === "object"
       ? source : { url: source, index: index + 1 };
-    const bestUrl = await resolveImageInTab(candidate.url);
+    const bestUrl = candidate.direct ? candidate.url : await resolveImageInTab(candidate.url);
+    if (!isCurrentEpoch(context.epoch) || !imageResolveSessions.has(sessionId)) break;
     if (bestUrl && !resolved.has(bestUrl)) {
       resolved.add(bestUrl);
       batchResolved.push({ url: bestUrl, index: candidate.index });
@@ -914,7 +926,9 @@ async function resolveImagesSequential(urls, context) {
         }
       }
 
+      if (!isCurrentEpoch(context.epoch) || !imageResolveSessions.has(sessionId)) break;
       await saveSessions();
+      if (!isCurrentEpoch(context.epoch)) break;
 
       sendProgress({
         type: "IMAGE_BATCH_READY",
@@ -932,7 +946,7 @@ async function resolveImagesSequential(urls, context) {
         // Serialized auto downloads; range selection already happened in content.js.
         const readyBatchIndex = batchIndex;
         autoDownloadQueue = autoDownloadQueue.then(async () => {
-          if (session.autoDownloadPaused ||
+          if (session.canceled || !isCurrentEpoch(context.epoch) || session.autoDownloadPaused ||
             session.downloadedBatches.has(readyBatchIndex) ||
             activeBatchDownloads.has(session.sessionId + ":" + readyBatchIndex)) return;
           const outcome = await runImageBatch(session, readyBatchIndex);
@@ -953,7 +967,7 @@ async function resolveImagesSequential(urls, context) {
     }
   }
 
-  sendProgress({
+  if (isCurrentEpoch(context.epoch)) sendProgress({
     type: "IMAGE_RESOLVE_PROGRESS",
     current: list.length,
     total: list.length,
@@ -968,6 +982,8 @@ async function resolveImagesSequential(urls, context) {
 }
 
 async function downloadMedia(payload) {
+  const epoch=payload.epoch;
+  if(!isCurrentEpoch(epoch))return;
   if (downloadInProgress) {
     sendProgress({ type: "DOWNLOAD_ERROR", message: "Download already running" });
     return;
@@ -997,6 +1013,7 @@ async function downloadMedia(payload) {
       let current = 0;
 
       for (const link of videos) {
+        if(!isCurrentEpoch(epoch))return;
         current += 1;
         sendProgress({ type: "DOWNLOAD_PROGRESS", stage: "resolve", current, total: videos.length });
         const directVideos = await resolveVideoInTab(link);
@@ -1012,6 +1029,7 @@ async function downloadMedia(payload) {
 
     if (images.length > 0) {
       await sessionsReady;
+      if(!isCurrentEpoch(epoch))return;
       const sessionId = "bulk_" + Date.now() + "_" + Math.floor(Math.random() * 1000000);
       const session = {
         sessionId, pageTitle, imageBaseName, timestamp, batchTotal: totalImageBatches,
@@ -1022,6 +1040,7 @@ async function downloadMedia(payload) {
       imageResolveSessions.set(sessionId, session);
       await saveSessions();
       for (let index = 1; index <= totalImageBatches; index += 1) {
+        if(!isCurrentEpoch(epoch))return;
         sendProgress({
           type: "IMAGE_BATCH_READY", sessionId, batchIndex: index,
           batchTotal: totalImageBatches,
@@ -1038,6 +1057,7 @@ async function downloadMedia(payload) {
       const entries = [];
       let processed = 0;
       for (const item of resolvedVideos) {
+        if(!isCurrentEpoch(epoch))return;
         const ext = getExtension(item.url, VIDEO_FALLBACK_EXTENSION);
         const entryName = `videos/video_${String(item.index).padStart(4, "0")}${ext}`;
         processed += 1;
@@ -1048,6 +1068,7 @@ async function downloadMedia(payload) {
         } catch (err) {
           invalidVideos += 1;
         }
+        if(!isCurrentEpoch(epoch))return;
         sendProgress({
           type: "DOWNLOAD_PROGRESS",
           stage: "download",
@@ -1065,7 +1086,7 @@ async function downloadMedia(payload) {
         batchIndex: 1,
         batchTotal: 1,
         batchType: "videos"
-      });
+      },()=>!isCurrentEpoch(epoch));
       if (result === null) {
         return;
       }
@@ -1073,6 +1094,7 @@ async function downloadMedia(payload) {
       totalSaved += result.saved;
     }
 
+    if(!isCurrentEpoch(epoch))return;
     if (zipNames.length === 0) {
       sendProgress({
         type: "DOWNLOAD_DONE",
@@ -1094,7 +1116,7 @@ async function downloadMedia(payload) {
       totalBytes
     });
   } catch (err) {
-    sendProgress({ type: "DOWNLOAD_ERROR", message: "Download failed" });
+    if(isCurrentEpoch(epoch))sendProgress({ type: "DOWNLOAD_ERROR", message: "Download failed" });
   } finally {
     downloadInProgress = false;
   }
@@ -1103,6 +1125,7 @@ async function downloadMedia(payload) {
 
 async function handleResolveImagesMessage(message, sender, sendResponse) {
   await sessionsReady;
+  if(!isCurrentEpoch(message.epoch)){sendResponse({ok:false,message:"Collection reset."});return;}
   if (imageResolveInProgress) {
     sendResponse({ ok: false, message: "Image resolve already running" });
     return;
@@ -1131,11 +1154,11 @@ async function handleResolveImagesMessage(message, sender, sendResponse) {
   resolveImagesSequential(urls, {
     sessionId,
     tabId: sender && sender.tab ? sender.tab.id : null,
-    autoDownload: Boolean(message.autoDownloadImages)
+    epoch:message.epoch, autoDownload: Boolean(message.autoDownloadImages)
   })
     .then((result) => {
       imageResolveInProgress = false;
-      const canceled = imageResolveCancel;
+      const canceled = imageResolveCancel || !isCurrentEpoch(message.epoch);
       imageResolveCancel = false;
       sendResponse({ ok: true, images: result.images || [], skipped: result.skipped || 0, canceled });
     })
@@ -1176,18 +1199,21 @@ function instagramSenderProfile(sender) {
 }
 const IG_ALARM="instagram-pending-downloads";
 async function queueInstagramBatches(session) {
-  if (session.directQueued) return;
+  if (session.directQueued || session.canceled || resetting) return;
   session.directQueued=true;
   try {
     if (!await chrome.alarms.get(IG_ALARM)) await chrome.alarms.create(IG_ALARM,{periodInMinutes:1});
+    if(session.canceled || resetting){session.directQueued=false;return;}
     session.autoPending=true;
     await saveSessions();
   } catch(err) { session.directQueued=false; throw err; }
   autoDownloadQueue=autoDownloadQueue.then(async()=>{
     for (const [index,items] of session.batches) {
+      if(session.canceled || resetting)return;
       if (!items.length || session.downloadedBatches.has(index)) continue;
       if (activeBatchDownloads.has(session.sessionId+":"+index)) return;
       const result=await runImageBatch(session,index);
+      if(session.canceled || resetting)return;
       if (!result.ok) {
         session.autoPending=false;
         await saveSessions();
@@ -1201,7 +1227,7 @@ async function queueInstagramBatches(session) {
 }
 async function restoreInstagramQueue() {
   await sessionsReady;
-  const pending=[...imageResolveSessions.values()].filter(s=>s.platform==="instagram" && s.autoPending);
+  const pending=[...imageResolveSessions.values()].filter(s=>s.autoPending);
   if (!pending.length) { await chrome.alarms.clear(IG_ALARM); return; }
   for (const session of pending) await queueInstagramBatches(session);
 }
@@ -1217,11 +1243,13 @@ async function releaseInstagramTab(tabId,sessionId) {
   if(record.autoDiscardable)await chrome.tabs.update(tabId,{autoDiscardable:true}).catch(()=>{});
 }
 async function beginInstagramTab(message,sender) {
-  if (!instagramSenderProfile(sender) || !sender.tab?.id) throw new Error("Invalid Instagram source tab");
+  await sessionsReady;
+  if(!isCurrentEpoch(message.epoch) || !sender.tab?.id || !supportedTab(sender.tab.url)) throw new Error("Invalid or reset source tab");
   const tabId=sender.tab.id,key=IG_LEASE_PREFIX+tabId;
   const prior=(await chrome.storage.session.get(key))[key],tab=await chrome.tabs.get(tabId);
+  if(!isCurrentEpoch(message.epoch))throw new Error("Collection reset.");
   await chrome.storage.session.set({[key]:{sessionId:message.sessionId,autoDiscardable:prior?prior.autoDiscardable:tab.autoDiscardable!==false}});
-  try { await chrome.tabs.update(tabId,{autoDiscardable:false}); }
+  try { await chrome.tabs.update(tabId,{autoDiscardable:false}); if(!isCurrentEpoch(message.epoch)){await releaseInstagramTab(tabId,message.sessionId);throw new Error("Collection reset.");} }
   catch(err){await releaseInstagramTab(tabId,message.sessionId);throw err;}
   return {ok:true};
 }
@@ -1229,6 +1257,7 @@ chrome.tabs.onUpdated.addListener((tabId,changeInfo)=>{if(changeInfo.status==="l
 chrome.tabs.onRemoved.addListener(tabId=>{chrome.storage.session.remove(IG_LEASE_PREFIX+tabId).catch(()=>{});});
 async function prepareInstagramImages(message, sender) {
   await sessionsReady;
+  if(!isCurrentEpoch(message.epoch))throw new Error("Collection reset.");
   const profile = instagramSenderProfile(sender);
   if (!profile || message.pageTitle !== profile || !/^ig_[a-z0-9_]+$/i.test(message.sessionId || "")) throw new Error("Invalid Instagram profile collection.");
   if (imageResolveSessions.has(message.sessionId)) {
@@ -1250,18 +1279,45 @@ async function prepareInstagramImages(message, sender) {
   const session = { sessionId: message.sessionId, platform: "instagram", pageTitle: profile, imageBaseName: sanitizeBaseName(profile) || "image", timestamp: formatTimestamp(new Date()), batchTotal: chunks.length, batches: new Map(chunks.map((batch,i) => [i+1,batch])), batchCandidates: new Map(), downloadedBatches: new Set() };
   imageResolveSessions.set(session.sessionId, session);
   try { await saveSessions(); } catch (err) { imageResolveSessions.delete(session.sessionId); throw err; }
+  if(!isCurrentEpoch(message.epoch))throw new Error("Collection reset.");
   for (const [batchIndex, batch] of session.batches) sendProgress({ type: "IMAGE_BATCH_READY", sessionId: session.sessionId, batchIndex, batchTotal: session.batchTotal, resolvedCount: batch.length, pageTitle: profile });
   if (message.autoDownload) await queueInstagramBatches(session);
   return { ok: true };
 }
+function supportedTab(raw) {
+  try {const h=new URL(raw).hostname;return h==="facebook.com" || h.endsWith(".facebook.com") || h==="fb.watch" || h==="instagram.com" || h.endsWith(".instagram.com");}catch(_){return false;}
+}
+async function resetAllScrapes() {
+  await sessionsReady;
+  if(resetting)throw new Error("Reset already in progress.");
+  resetting=true;
+  resetEpoch="reset_"+Date.now()+"_"+Math.random().toString(36).slice(2);
+  imageResolveCancel=true;
+  for(const session of imageResolveSessions.values()){session.canceled=true;session.autoPending=false;}
+  imageResolveSessions.clear();
+  try {
+    await saveSessions();
+    await chrome.alarms.clear(IG_ALARM);
+    const tabs=await chrome.tabs.query({});
+    await Promise.allSettled(tabs.filter(t=>supportedTab(t.url)).map(t=>chrome.tabs.sendMessage(t.id,{type:"RESET"})));
+    await Promise.allSettled([...activeZipDownloads].map(id=>chrome.downloads.cancel(id)));
+    const leases=await chrome.storage.session.get(null);
+    await Promise.allSettled(Object.keys(leases).filter(k=>k.startsWith(IG_LEASE_PREFIX)).map(k=>releaseInstagramTab(Number(k.slice(IG_LEASE_PREFIX.length)))));
+    await clearAllSavedImages();
+    return {ok:true,epoch:resetEpoch};
+  }finally{resetting=false;}
+}
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !message.type) return;
   const respond = promise => { Promise.resolve(promise).then(sendResponse).catch(err => sendResponse({ ok: false, message: err.message })); return true; };
+  if(message.type==="RESET_ALL_SCRAPES")return respond(resetAllScrapes());
+  if(message.type==="GET_SCRAPE_EPOCH")return respond(sessionsReady.then(()=>({ok:!resetting,epoch:resetEpoch})));
   if (message.type === "IG_TAB_BEGIN") return respond(beginInstagramTab(message,sender));
   if (message.type === "IG_TAB_END") return respond(releaseInstagramTab(sender.tab?.id,message.sessionId).then(()=>({ok:true})));
   if (message.type === "PREPARE_INSTAGRAM_IMAGES") return respond(prepareInstagramImages(message, sender));
   if (message.type === "START_INSTAGRAM_BATCHES") return respond((async () => {
     await sessionsReady;
+    if(!isCurrentEpoch(message.epoch))throw new Error("Collection reset.");
     const session = imageResolveSessions.get(message.sessionId);
     if (!session || session.platform !== "instagram" || session.pageTitle !== instagramSenderProfile(sender)) throw new Error("Instagram batch not found.");
     if (session.downloadedBatches.size === session.batchTotal) return { ok: true, message: "All selected image batches already downloaded." };
@@ -1277,7 +1333,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "DOWNLOAD_IMAGE_BATCH") {
     handleDownloadImageBatchMessage(message, sendResponse).catch(err => sendResponse({ ok: false, message: err.message })); return true;
   }
+  if(message.type==="START_FACEBOOK_BATCHES")return respond((async()=>{
+    await sessionsReady;
+    if(!isCurrentEpoch(message.epoch))throw new Error("Collection reset.");
+    const session=imageResolveSessions.get(message.sessionId);
+    if(!session)throw new Error("No image batches available.");
+    await queueInstagramBatches(session);return {ok:true};
+  })());
   if (message.type === "DOWNLOAD_MEDIA") {
+    if(!isCurrentEpoch(message.payload?.epoch)){sendResponse({ok:false,message:"Collection reset."});return;}
     if (downloadInProgress) { sendResponse({ ok: false, message: "Download already running" }); return; }
     downloadMedia(message.payload || {}); sendResponse({ ok: true });
   }

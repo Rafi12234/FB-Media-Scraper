@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "FB & Instagram Media Scraper",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Collect Facebook media and Instagram profile images in resumable ZIP batches.",
   "permissions": [
     "activeTab",

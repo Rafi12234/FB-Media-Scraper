@@ -2,6 +2,10 @@
 
 Chrome extension for Facebook media and Instagram public-profile grid images. It auto-scrolls, collects links, and downloads selected images in resumable ZIP batches. No native host or device registration is required.
 
+## Version 1.3: both platforms and full reset
+
+Both Facebook and Instagram count eligible visible photo tiles in discovery order, retain only the selected range, and stop scrolling at the upper bound. Earlier tiles must still be traversed because the websites lazy-load their grids. Facebook resolves only the retained photo links; the manual download button uses the saved batches without selecting the range twice. Keep the source tab open and Chrome running. Reset stops collections across both sites, cancels pending image jobs and active extension ZIP downloads, removes saved session metadata and deletes unsaved recovery checkpoints. Already completed ZIP files in Downloads are not deleted. Reset keeps your chosen settings; use Save partial ZIP before Reset if you want to preserve unfinished images. Start creates fresh in-memory results, but previously saved recoverable batches remain until Reset.
+
 ## Features
 - Auto-scroll scraping for images and videos
 - Export scraped results as JSON or TXT
@@ -54,7 +58,7 @@ Instagram and Facebook CDN permissions are used to download selected images.
 1. Open a public Instagram profile (main post grid, not the home feed or a Reel).
 2. Open the extension, keep Include images enabled, set the optional image range, and click Start.
 3. The extension scrolls from the top and collects the largest image URL advertised by each rendered post tile, deduplicated by post ID. Keep the profile tab open. Stop ends collection and prepares collected images.
-4. With automatic downloads enabled, selected images are queued as resumable ZIP batches; otherwise click Download Media Files or an individual Download / Resume batch button. The range is applied once, using options from Start.
+4. With automatic downloads enabled, selected images are queued as resumable ZIP batches; otherwise click Download Media Files or an individual Download / Resume batch button. The range is applied during collection using options from Start.
 5. ZIPs are named `instagram_media_YYYYMMDD_HHMMSS.zip` (part suffixes for multiple batches). Image filenames include the profile name and discovery index.
 
 Instagram support is images-only. The grid normally exposes one cover per post, not every carousel slide, and can expose compressed previews instead of originals. Reel covers are skipped when identifiable and Exclude video thumbnails is enabled. Private, login-blocked or unavailable content is not a supported target; the extension does not bypass access restrictions or independently verify public/private status. Only collect content you are authorized to use and in accordance with platform terms. Instagram can change page structure or expire CDN URLs; reload and collect again if needed.
@@ -62,8 +66,8 @@ Instagram support is images-only. The grid normally exposes one cover per post, 
 ## Image ranges and interruption recovery
 
 1. Set **Image From #** and optionally **Image To #** in the popup. The range is **1-based and inclusive**: 246–700 skips the first 245 image links and selects at most 455 images. Leave **To** blank to include everything from **From** onward.
-2. Click **Start**. The extension first collects Facebook image-page links in insertion order, and then resolves only entries inside the range. With **Auto-download resolved batches** checked (the default), it downloads each ready batch. Uncheck it to download individual batches manually.
-3. **Download Media Files** is a separate flow: it applies the same range to the *collected direct-image URL list* and downloads it in resumable batches. Since the two link lists can differ, don't use both flows for the same content unless you want duplicate ZIPs.
+2. Click **Start**. The extension counts Facebook photo tiles in discovery order, retains only links inside the range, and resolves only those links. With **Auto-download resolved batches** checked (the default), it downloads each ready batch. Uncheck it to download individual batches manually.
+3. **Download Media Files** queues the existing range-selected image batches and optionally downloads collected videos; it does not apply the image range a second time.
 4. Every successfully fetched image is persisted to the extension's IndexedDB **before** ZIP creation. If the connection, Chrome or the background worker stops, reopen the popup. Use **Download / Resume Batch** to fetch only missing images.
 5. Use **Save partial ZIP (N images)** to create an archive from the successfully fetched images, without waiting for the rest. After repeated fetch failures the extension also tries to download a partial ZIP automatically; checkpoints remain available for retry.
 6. Only after Chrome confirms a full ZIP download does the extension mark the batch complete and delete its saved Blobs. Checkpoints for unfinished batches remain available in the same Chrome profile.

@@ -35,6 +35,8 @@ async function fetchImageWithRetry(url) {
 
 async function runImageBatch(session, batchIndex) {
   const key = session.sessionId + ":" + batchIndex;
+  const canceled=()=>Boolean(session.canceled);
+  if(canceled())return {ok:false,message:"Reset"};
   if (activeBatchDownloads.has(key)) {
     return { ok: false, message: "Batch is already running" };
   }
@@ -51,6 +53,7 @@ async function runImageBatch(session, batchIndex) {
     savedCount = savedIndices.size;
     let consecutiveFailures = 0;
     for (let position = 0; position < items.length; position += 1) {
+      if(canceled())return {ok:false,message:"Reset"};
       const item = items[position];
       if (savedIndices.has(item.index)) continue;
       let blob;
@@ -59,11 +62,13 @@ async function runImageBatch(session, batchIndex) {
       } catch (err) {
         consecutiveFailures += 1;
       }
+      if(canceled())return {ok:false,message:"Reset"};
       if (blob) {
         const filename = "images/" + (session.imageBaseName || "image") +
           "_" + item.index + getExtension(item.url, ".jpg");
         try {
           await saveImageCheckpoint(key, item.index, filename, blob);
+          if(canceled()){await removeSavedImages(key);return {ok:false,message:"Reset"};}
         } catch (err) {
           throw new Error("Recovery storage unavailable or full; free disk space and resume.");
         }
@@ -85,6 +90,7 @@ async function runImageBatch(session, batchIndex) {
       await sleep(100);
     }
     const records = await readSavedImages(key);
+    if(canceled())return {ok:false,message:"Reset"};
     if (!records.length) throw new Error("No images fetched. Retry the batch.");
     const partial = records.length < items.length;
     const normalZip = buildImageZipName(
@@ -96,8 +102,9 @@ async function runImageBatch(session, batchIndex) {
     const result = await createAndDownloadZip(
       records.map((record) => ({ name: record.name, blob: record.blob })),
       zipName,
-      { batchIndex, batchTotal: session.batchTotal || 1, batchType: "images" }
+      { batchIndex, batchTotal: session.batchTotal || 1, batchType: "images" }, canceled
     );
+    if(canceled())return {ok:false,message:"Reset"};
     if (result === null) {
       throw new Error("ZIP could not be downloaded. Cached images are still available.");
     }
@@ -113,13 +120,13 @@ async function runImageBatch(session, batchIndex) {
     });
     return { ok: !partial, partial, saved: records.length, zipName };
   } catch (err) {
-    sendProgress({
+    if(!canceled())sendProgress({
       type: "DOWNLOAD_ERROR", message: err.message || "Batch interrupted; cached images are recoverable."
     });
     return { ok: false, message: err.message || "Batch interrupted" };
   } finally {
     activeBatchDownloads.delete(key);
-    sendProgress({
+    if(!canceled())sendProgress({
       type: "IMAGE_CHECKPOINT", sessionId: session.sessionId, batchIndex,
       savedCount: await countSavedImages(key).catch(() => savedCount),
       total: items.length, active: false,
@@ -150,10 +157,11 @@ async function listBatchStatuses() {
 async function savePartialBatch(sessionId, batchIndex) {
   await sessionsReady;
   const session = imageResolveSessions.get(sessionId);
-  if (!session || !session.batches.has(batchIndex)) {
+  if (!session || session.canceled || !session.batches.has(batchIndex)) {
     return { ok: false, message: "Batch not found" };
   }
   const records = await readSavedImages(sessionId + ":" + batchIndex);
+  if(session.canceled)return {ok:false,message:"Reset"};
   if (!records.length) return { ok: false, message: "No recovered images to save yet" };
   const zipName = buildImageZipName(
     (session.platform === "instagram" ? "instagram_media_" : "fb_media_") + session.timestamp, batchIndex, session.batchTotal || 1
@@ -161,7 +169,7 @@ async function savePartialBatch(sessionId, batchIndex) {
   const result = await createAndDownloadZip(
     records.map((record) => ({ name: record.name, blob: record.blob })),
     zipName,
-    { batchIndex, batchTotal: session.batchTotal || 1, batchType: "images" }
+    { batchIndex, batchTotal: session.batchTotal || 1, batchType: "images" },()=>Boolean(session.canceled)
   );
   return result === null
     ? { ok: false, message: "Recovery ZIP failed; saved images remain available" }

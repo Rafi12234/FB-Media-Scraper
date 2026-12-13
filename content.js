@@ -1,5 +1,5 @@
 const defaultOptions = {
-  maxScrolls: 200,
+  maxScrolls: 0,
   idleLimit: 5,
   delayMs: 1200,
   includeImages: true,
@@ -70,6 +70,12 @@ const SMALL_MARKERS = [
 
 const state = {
   running: false,
+  finishing: false,
+  generation: 0,
+  epoch: null,
+  tracker: null,
+  completion: "",
+  error: "",
   resolvingImages: false,
   resolveRequestId: 0,
   resolveSessionId: "",
@@ -141,7 +147,7 @@ function isFacebookImagePageUrl(url) {
   try {
     const parsed = new URL(url);
     const host = parsed.hostname.toLowerCase();
-    if (!host.endsWith("facebook.com")) return false;
+    if (host !== "facebook.com" && !host.endsWith(".facebook.com")) return false;
     const path = parsed.pathname.toLowerCase();
     const params = parsed.searchParams;
     if (path.includes("photo.php") || path.includes("/photo/") || path.includes("/photos/")) return true;
@@ -407,108 +413,53 @@ function extractDirectVideosFromDom() {
   return extractVideoUrlsFromText(chunks.join("\n"));
 }
 
-function addImage(url) {
-  if (!url) return;
-  if (isLikelyImage(url)) {
-    state.images.add(url);
-  }
+function photoIdentity(url) {
+  if (!isFacebookImagePageUrl(url)) return "";
+  const u = new URL(url), id = u.searchParams.get("fbid") || u.searchParams.get("photo_id");
+  if (id) return "photo:"+id;
+  const parts=u.pathname.split("/").filter(Boolean);
+  const last=parts.at(-1);
+  if (last && /^\d+$/.test(last) && (parts.includes("photos") || parts.includes("photo"))) return "photo:"+last;
+  return u.origin+u.pathname+(u.searchParams.has("story_fbid")?"?story_fbid="+u.searchParams.get("story_fbid"):"");
 }
-
-function addImageCandidate(url) {
-  if (!url) return;
-  if (isFacebookImagePageUrl(url)) {
-    state.imageCandidates.add(url);
-  }
+function addVideo(url) { if (url && isLikelyVideo(url)) state.videos.add(url); }
+function collectPhoto(url, direct=false) {
+  if (!state.options.includeImages || !state.tracker || !url) return;
+  const key=direct ? "direct:"+new URL(url).pathname : photoIdentity(url);
+  if (!key) return;
+  state.tracker.observe(key,()=>({url,direct}));
 }
-
-function addVideo(url) {
-  if (!url) return;
-  if (isLikelyVideo(url)) {
-    state.videos.add(url);
-  }
-}
-
-function collectFromSrcset(value) {
-  if (!value) return;
-  const parts = value.split(",");
-  parts.forEach((part) => {
-    const token = part.trim().split(/\s+/)[0];
-    const url = normalizeUrl(token);
-    addImage(url);
-    addVideo(url);
-  });
-}
-
-function collectFromStyle(value, allowImages) {
-  if (!value) return;
-  const matches = value.match(/url\(([^)]+)\)/gi);
-  if (!matches) return;
-  matches.forEach((entry) => {
-    const inner = entry.replace(/^url\(/i, "").replace(/\)$/i, "");
-    const url = normalizeUrl(inner);
-    if (allowImages) {
-      addImage(url);
-    }
-    addVideo(url);
-  });
-}
-
-function collectImageCandidateFromImg(img) {
-  if (!img || typeof img.closest !== "function") return;
-  const anchor = img.closest("a[href]");
-  if (!anchor) return;
-  const url = normalizeUrl(anchor.getAttribute("href"));
-  addImageCandidate(url);
-}
-
 function extractAll() {
-  const inImageViewer = isImageViewerPage();
-
-  document.querySelectorAll("img").forEach((img) => {
-    if (inImageViewer) {
-      ["src", "data-src", "data-lazy-src", "data-original", "data-url", "data-image"].forEach((attr) => {
-        addImage(normalizeUrl(img.getAttribute(attr)));
-      });
-      collectFromSrcset(img.getAttribute("srcset"));
-      collectFromSrcset(img.getAttribute("data-srcset"));
+  const tracker=state.tracker;
+  if (!tracker) return;
+  // Photo links in DOM order; do not store URLs outside the selected range.
+  if (state.options.includeImages && !tracker.limitReached) {
+    for (const anchor of document.querySelectorAll("a[href]")) {
+      const url=normalizeUrl(anchor.getAttribute("href"));
+      if (isFacebookImagePageUrl(url) && anchor.querySelector("img")) collectPhoto(url);
+      if (tracker.limitReached) break;
     }
-    collectImageCandidateFromImg(img);
-  });
-
-  document.querySelectorAll("video, source").forEach((node) => {
-    addVideo(normalizeUrl(node.getAttribute("src")));
-    collectFromSrcset(node.getAttribute("srcset"));
-  });
-
-  document.querySelectorAll("a[href]").forEach((anchor) => {
-    const url = normalizeUrl(anchor.getAttribute("href"));
-    addVideo(url);
-    addImage(url);
-  });
-
-  document.querySelectorAll("[style]").forEach((node) => {
-    const style = node.getAttribute("style") || "";
-    if (style.includes("url(")) {
-      collectFromStyle(style, inImageViewer);
+    // Preserve direct-image support on standalone image viewers, without
+    // mixing thumbnail variants with photo-page ordinals.
+    if (!tracker.count && isImageViewerPage()) {
+      const best=[...document.querySelectorAll("img")].filter(img=>isLikelyImage(normalizeUrl(img.currentSrc || img.src))).sort((a,b)=>(b.naturalWidth*b.naturalHeight)-(a.naturalWidth*a.naturalHeight))[0];
+      if (best) collectPhoto(normalizeUrl(best.currentSrc || best.src),true);
     }
-  });
+  }
+  if (state.options.includeVideos && !tracker.limitReached) {
+    for (const node of document.querySelectorAll("video, source, a[href]")) addVideo(normalizeUrl(node.getAttribute("src") || node.getAttribute("href")));
+  }
 }
-
+function status() {
+  return {platform:"facebook",running:state.running,resolvingImages:state.resolvingImages,imageCandidates:state.tracker?.count || 0,images:state.resolvingImages || state.resolveSessionId ? state.images.size : state.tracker?.selectedCount || 0,videos:state.videos.size,rangeTo:state.options.imageTo,completion:state.completion,error:state.error,epoch:state.epoch};
+}
 function sendProgress() {
-  chrome.runtime.sendMessage({
-    type: "SCRAPE_PROGRESS",
-    running: state.running,
-    resolvingImages: state.resolvingImages,
-    imageCandidates: state.imageCandidates.size,
-    images: state.images.size,
-    videos: state.videos.size
-  });
+  chrome.runtime.sendMessage({type:"SCRAPE_PROGRESS",...status()}).catch(()=>{});
 }
-
 function sendResolveImages(urls, requestId, sessionId, pageTitle, pageUrl) {
   return new Promise((resolve) => {
     chrome.runtime.sendMessage(
-      { type: "RESOLVE_IMAGES", urls, requestId, sessionId, pageTitle, pageUrl, autoDownloadImages: state.options.autoDownloadImages },
+      { type: "RESOLVE_IMAGES", urls, requestId, sessionId, pageTitle, pageUrl, autoDownloadImages: state.options.autoDownloadImages, epoch:state.epoch },
       (response) => {
       const err = chrome.runtime.lastError;
       if (err) {
@@ -521,130 +472,75 @@ function sendResolveImages(urls, requestId, sessionId, pageTitle, pageUrl) {
   });
 }
 
-function cancelResolveImages() {
-  state.resolveRequestId += 1;
-  state.resolveSessionId = "";
-  state.resolvingImages = false;
-  chrome.runtime.sendMessage({ type: "CANCEL_RESOLVE_IMAGES" }, () => {
-    // ignore
-  });
+function resetLocal() {
+  state.generation++; state.resolveRequestId++;
+  state.running=false; state.finishing=false; state.resolvingImages=false; state.resolveSessionId="";
+  state.images.clear(); state.imageCandidates.clear(); state.videos.clear(); state.videoResolved.clear();
+  state.tracker=null; state.completion=""; state.error=""; state.epoch=null;
 }
-
-
-
-async function resolveFullSizeImages() {
-  if (!state.options.includeImages) return;
-  if (state.resolvingImages) return;
-  // Collect ALL links first, then select the requested 1-based inclusive range.
-  const candidates = ImageRange.select(
-    Array.from(state.imageCandidates),
-    state.options.imageFrom,
-    state.options.imageTo
-  );
-  if (candidates.length === 0) {
-    sendProgress();
-    return;
-  }
-
-  state.resolvingImages = true;
+async function resolveFullSizeImages(generation) {
+  if (generation!==state.generation || !state.options.includeImages) return;
+  const candidates=state.tracker.items();
+  if (!candidates.length) { sendProgress(); return; }
+  state.resolvingImages=true;
+  const requestId=++state.resolveRequestId, sessionId="fb_"+Date.now()+"_"+Math.random().toString(36).slice(2);
+  state.resolveSessionId=sessionId;
   sendProgress();
-
-  const requestId = state.resolveRequestId + 1;
-  state.resolveRequestId = requestId;
-  const sessionId = `${Date.now()}_${Math.floor(Math.random() * 1000000)}`;
-  state.resolveSessionId = sessionId;
-  const pageTitle = getStablePageTitle();
-  const pageUrl = window.location.href;
-
-  const response = await sendResolveImages(candidates, requestId, sessionId, pageTitle, pageUrl);
-  if (requestId !== state.resolveRequestId) {
-    return;
-  }
-
-  const resolved = Array.isArray(response.images) ? response.images : [];
-  resolved.forEach((url) => addImage(url));
-
-  state.resolvingImages = false;
-  sendProgress();
+  const response=await sendResolveImages(candidates,requestId,sessionId,getStablePageTitle(),location.href);
+  if (generation!==state.generation || requestId!==state.resolveRequestId) return;
+  for (const url of response.images || []) if (isLikelyImage(url)) state.images.add(url);
+  if (response.ok===false) state.error=response.message || "Image resolution interrupted; check saved batches.";
+  state.resolvingImages=false; sendProgress();
 }
-
-async function runScrape() {
-  if (state.running) return;
-  state.running = true;
-  state.scrollCount = 0;
-  state.idleCount = 0;
-  state.lastHeight = document.documentElement.scrollHeight || document.body.scrollHeight;
-
-  while (state.running) {
-    extractAll();
-    sendProgress();
-
-    const maxScrolls = Number(state.options.maxScrolls) || 0;
-    if (maxScrolls > 0 && state.scrollCount >= maxScrolls) {
-      break;
-    }
-
-    window.scrollTo(0, document.body.scrollHeight);
+async function runScrape(generation) {
+  let idle=0, step=0, lastHeight=-1;
+  const page=location.href, leaseId="fbtab_"+generation+"_"+Date.now();
+  let leased=false;
+  try {
+    const lease=await chrome.runtime.sendMessage({type:"IG_TAB_BEGIN",sessionId:leaseId,epoch:state.epoch});
+    leased=!!lease?.ok;
+    if (generation!==state.generation) return;
     await sleep(state.options.delayMs);
-
-    const newHeight = document.documentElement.scrollHeight || document.body.scrollHeight;
-    if (newHeight === state.lastHeight) {
-      state.idleCount += 1;
-    } else {
-      state.idleCount = 0;
-      state.lastHeight = newHeight;
+    while (generation===state.generation && state.running) {
+      if (location.href!==page) { state.error="Page changed. Start again."; return; }
+      const before=state.tracker.count, beforeVideos=state.videos.size;
+      extractAll(); sendProgress();
+      if (state.tracker.limitReached) {state.completion="Selected range complete";break;}
+      const el=document.scrollingElement || document.documentElement;
+      const height=el.scrollHeight, viewport=el.clientHeight || window.innerHeight;
+      const atBottom=el.scrollTop+viewport>=height-8;
+      idle=atBottom && height===lastHeight && before===state.tracker.count && beforeVideos===state.videos.size ? idle+1 : 0;
+      lastHeight=height;
+      if (idle>=state.options.idleLimit) {state.completion="End of page reached";break;}
+      if (state.options.maxScrolls>0 && step>=state.options.maxScrolls) {state.completion="Maximum scroll limit reached";break;}
+      window.scrollBy(0,Math.max(100,Math.floor(viewport*0.8)));step++;
+      await sleep(state.options.delayMs);
     }
-
-    state.scrollCount += 1;
-    if (state.idleCount >= state.options.idleLimit) {
-      break;
-    }
+    if (generation!==state.generation) return;
+    state.running=false; state.finishing=true;
+    if (!state.completion) state.completion="Collection stopped";
+    await resolveFullSizeImages(generation);
+  } catch(err) {if(generation===state.generation)state.error=err.message;}
+  finally {
+    if(generation===state.generation){state.running=false;state.finishing=false;sendProgress();}
+    if(leased)chrome.runtime.sendMessage({type:"IG_TAB_END",sessionId:leaseId}).catch(()=>{});
   }
-
-  state.running = false;
-  extractAll();
-  sendProgress();
-  resolveFullSizeImages();
 }
-
-
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message,sender,sendResponse)=>{
   if (!message || !message.type) return;
-
-  if (message.type === "START") {
-    state.options = Object.assign({}, defaultOptions, message.options || {});
-    cancelResolveImages();
-    runScrape();
-    sendResponse({ ok: true });
-    return;
+  if (message.type==="START") {
+    if(state.running || state.finishing || state.resolvingImages){sendResponse({ok:false,message:"Collection already running."});return;}
+    const options={...defaultOptions,...message.options};
+    try {const r=ImageRange.bounds(options.imageFrom,options.imageTo);options.imageFrom=r.from;options.imageTo=r.to;}
+    catch(err){sendResponse({ok:false,message:err.message});return;}
+    resetLocal();state.options=options;state.epoch=message.epoch;state.tracker=ImageRange.tracker(options.imageFrom,options.imageTo);
+    state.running=true;window.scrollTo(0,0);const generation=state.generation;
+    sendResponse({ok:true});runScrape(generation);return;
   }
-
-  if (message.type === "STOP") {
-    state.running = false;
-    cancelResolveImages();
-    sendProgress();
-    sendResponse({ ok: true });
-    return;
-  }
-
-  if (message.type === "RESET") {
-    state.images.clear();
-    state.imageCandidates.clear();
-    state.videos.clear();
-    state.running = false;
-    cancelResolveImages();
-    sendProgress();
-    sendResponse({ ok: true });
-    return;
-  }
-
-  if (message.type === "GET_RESULTS") {
-    sendResponse({
-      ok: true, platform: "facebook", pageUrl: window.location.href,
-      pageTitle: getStablePageTitle(), extractedAt: new Date().toISOString(),
-      images: Array.from(state.images), videos: Array.from(state.videos)
-    });
-    return;
+  if(message.type==="STOP"){if(state.running){state.running=false;state.finishing=true;}sendResponse({ok:true});return;}
+  if(message.type==="RESET"){resetLocal();sendResponse({ok:true});return;}
+  if(message.type==="GET_RESULTS"){
+    sendResponse({ok:true,platform:"facebook",pageUrl:location.href,pageTitle:getStablePageTitle(),extractedAt:new Date().toISOString(),images:[...state.images],videos:[...state.videos],sessionId:state.resolveSessionId,epoch:state.epoch,running:state.running||state.finishing||state.resolvingImages});return;
   }
 
   if (message.type === "PING") {
@@ -666,18 +562,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return;
     }
     const batchImages = Array.isArray(message.images) ? message.images : [];
-    batchImages.forEach((url) => addImage(url));
+    batchImages.forEach((url) => {if(isLikelyImage(url))state.images.add(url);});
     sendProgress();
     return;
   }
 
   if (message.type === "GET_STATUS") {
-    sendResponse({
-      running: state.running,
-      resolvingImages: state.resolvingImages,
-      imageCandidates: state.imageCandidates.size,
-      images: state.images.size,
-      videos: state.videos.size
-    });
+    sendResponse(status());
   }
 });

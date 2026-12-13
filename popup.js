@@ -17,6 +17,7 @@ const videoCountEl = document.getElementById("videoCount");
 const batchSectionEl = document.getElementById("batchSection");
 const batchListEl = document.getElementById("batchList");
 const batchButtons = new Map();
+let resetBusy=false, currentEpoch=null, uiRevision=0;
 
 const fields = {
   maxScrolls: document.getElementById("maxScrolls"),
@@ -53,8 +54,9 @@ function clearBatchSection() {
 }
 
 function restoreBatchButtons() {
+  const revision=uiRevision;
   chrome.runtime.sendMessage({ type: "GET_BATCH_STATUS" }, (response) => {
-    if (chrome.runtime.lastError || !response || !Array.isArray(response.batches)) return;
+    if (resetBusy || revision!==uiRevision || chrome.runtime.lastError || !response || !Array.isArray(response.batches)) return;
     response.batches.forEach(addBatchButton);
   });
 }
@@ -236,7 +238,11 @@ document.getElementById("startBtn").addEventListener("click", async () => {
   }
   saveOptions(options);
   try {
-    const response = await sendToActiveTab({ type: "START", options });
+    if(resetBusy)return;
+    const epoch=await chrome.runtime.sendMessage({type:"GET_SCRAPE_EPOCH"});
+    if(!epoch?.ok)throw new Error("Reset in progress.");
+    currentEpoch=epoch.epoch;
+    const response = await sendToActiveTab({ type: "START", options, epoch:currentEpoch });
     if (response && response.ok === false) {
       setStatus(response.message || "Unable to complete request");
       return;
@@ -257,14 +263,17 @@ document.getElementById("stopBtn").addEventListener("click", async () => {
 });
 
 document.getElementById("resetBtn").addEventListener("click", async () => {
-  try {
-    await sendToActiveTab({ type: "RESET" });
-    updateCounts(0, 0);
-    clearBatchSection();
-    setStatus("Idle");
-  } catch (err) {
-    setStatus("Open a Facebook page or Instagram public profile (refresh the tab after updating)");
-  }
+  if(resetBusy)return;
+  resetBusy=true;uiRevision++;
+  const buttons=[...document.querySelectorAll("button")];buttons.forEach(b=>b.disabled=true);
+  setStatus("Resetting all scrape data...");
+  try{
+    const result=await chrome.runtime.sendMessage({type:"RESET_ALL_SCRAPES"});
+    if(!result?.ok)throw new Error(result?.message || "Reset failed.");
+    currentEpoch=result.epoch;
+    updateCounts(0,0);clearBatchSection();setStatus("Idle — all scrape data cleared");
+  }catch(err){setStatus(err.message);}
+  finally{resetBusy=false;buttons.forEach(b=>b.disabled=false);}
 });
 
 document.getElementById("downloadJson").addEventListener("click", async () => {
@@ -350,18 +359,25 @@ document.getElementById("downloadMedia").addEventListener("click", async () => {
     saveOptions(options);
     const timestamp = formatTimestamp(new Date());
     const images = Array.isArray(data.images) ? data.images : [];
-    const selectedImages = options.includeImages
-      ? ImageRange.select(images, options.imageFrom, options.imageTo) : [];
+    if(data.running){setStatus("Wait for collection and image resolution to finish.");return;}
+    if(options.includeImages && data.sessionId){
+      const r=await chrome.runtime.sendMessage({type:"START_FACEBOOK_BATCHES",sessionId:data.sessionId,epoch:data.epoch});
+      if(!r?.ok){setStatus(r?.message || "Unable to start image batches");return;}
+      restoreBatchButtons();
+    }
+    const selectedImages = []; // Already range-selected and persisted; never slice twice.
     const videos = Array.isArray(data.videos) ? data.videos : [];
     const payload = {
       pageUrl: data.pageUrl || "",
       pageTitle: data.pageTitle || "",
+      epoch:data.epoch,
       timestamp,
       options,
       images: selectedImages,
       videos: options.includeVideos ? videos : []
     };
 
+    if(!payload.videos.length){setStatus(data.sessionId?"Image batches queued (or already downloaded).":"No media collected.");return;}
     chrome.runtime.sendMessage({ type: "DOWNLOAD_MEDIA", payload }, (response) => {
       const err = chrome.runtime.lastError;
       if (err) {
@@ -380,15 +396,16 @@ document.getElementById("downloadMedia").addEventListener("click", async () => {
 });
 
 chrome.runtime.onMessage.addListener((message) => {
+  if(resetBusy || (message.epoch!=null && currentEpoch!=null && message.epoch!==currentEpoch))return;
   if (message.type === "SCRAPE_PROGRESS") {
     updateCounts(message.images, message.videos);
     if (message.error) {
       setStatus(message.error);
     } else if (message.resolvingImages) {
       setStatus("Resolving images...");
-    } else if (message.platform === "instagram" && message.running) {
+    } else if (message.platform && message.running) {
       setStatus(`Scanning ${message.imageCandidates || 0}${message.rangeTo ? "/" + message.rangeTo : ""} • ${message.images || 0} selected`);
-    } else if (message.platform === "instagram" && message.completion) {
+    } else if (message.platform && message.completion) {
       setStatus(message.completion);
     } else if (message.running && (message.imageCandidates || 0) > 0) {
       setStatus(`Collecting links ${message.imageCandidates}`);
@@ -477,6 +494,7 @@ chrome.runtime.onMessage.addListener((message) => {
 (function initialize() {
 
   loadOptions();
+  chrome.runtime.sendMessage({type:"GET_SCRAPE_EPOCH"}).then(r=>{if(!resetBusy)currentEpoch=r.epoch;}).catch(()=>{});
   restoreBatchButtons();
 
   sendToActiveTab({ type: "GET_STATUS" })
@@ -486,9 +504,9 @@ chrome.runtime.onMessage.addListener((message) => {
         setStatus(data.error);
       } else if (data.resolvingImages) {
         setStatus("Resolving images...");
-      } else if (data.platform === "instagram" && data.running) {
+      } else if (data.platform && data.running) {
       setStatus(`Scanning ${data.imageCandidates || 0}${data.rangeTo ? "/" + data.rangeTo : ""} • ${data.images || 0} selected`);
-    } else if (data.platform === "instagram" && data.completion) {
+    } else if (data.platform && data.completion) {
       setStatus(data.completion);
     } else if (data.running && (data.imageCandidates || 0) > 0) {
         setStatus(`Collecting links ${data.imageCandidates}`);

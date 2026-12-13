@@ -69,3 +69,13 @@ async function removeSavedImages(batchKey) {
     tx.onabort = () => { db.close(); reject(tx.error || new Error("Saved image removal aborted")); };
   });
 }
+
+async function clearAllSavedImages() {
+  const db=await openRecoveryDb();
+  return new Promise((resolve,reject)=>{
+    const tx=db.transaction(RECOVERY_STORE,"readwrite");
+    tx.objectStore(RECOVERY_STORE).clear();
+    tx.oncomplete=()=>{db.close();resolve();};
+    tx.onerror=tx.onabort=()=>{db.close();reject(tx.error || new Error("Cannot clear recovery storage"));};
+  });
+}

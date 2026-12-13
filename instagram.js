@@ -106,17 +106,18 @@
   const sameProfile = job => profileName(location.href) === job.profile;
   const images = job => job.tracker.items().map(item => item.url);
   function status(job = current) {
-    return { platform: "instagram", running: !!job?.running, resolvingImages: !!job?.preparing, images: job?.tracker.selectedCount || 0, videos: 0, imageCandidates: job?.tracker.count || 0, rangeTo: job?.options.imageTo || 0, completion: job?.completion || "", error: job?.error || "" };
+    return { platform: "instagram", running: !!job?.running, resolvingImages: !!job?.preparing, images: job?.tracker.selectedCount || 0, videos: 0, imageCandidates: job?.tracker.count || 0, rangeTo: job?.options.imageTo || 0, completion: job?.completion || "", error: job?.error || "", epoch:job?.epoch };
   }
   function progress(job) { if (current === job) send({ type: "SCRAPE_PROGRESS", ...status(job) }).catch(() => {}); }
   function scan(job) { if (sameProfile(job)) collectSelected(document.querySelector("main"), location.href, job.profile, job.options, job.tracker); }
   function prepare(job) {
+    if (current!==job || job.aborted) return Promise.resolve({ok:false,message:"Collection reset."});
     if (job.prepared) return Promise.resolve({ ok: true });
     if (job.promise) return job.promise;
     const selected = job.tracker.items();
     if (!selected.length) { job.error = "No visible post images in the selected range."; progress(job); return Promise.resolve({ ok: false, message: job.error }); }
     job.preparing = true; job.error = ""; progress(job);
-    job.promise = send({ type: "PREPARE_INSTAGRAM_IMAGES", sessionId: job.id, pageTitle: job.profile, images: selected, autoDownload: job.options.autoDownloadImages })
+    job.promise = send({ type: "PREPARE_INSTAGRAM_IMAGES", sessionId: job.id, epoch:job.epoch, pageTitle: job.profile, images: selected, autoDownload: job.options.autoDownloadImages })
       .then(response => { if (!response.ok) throw new Error(response.message || "Unable to prepare image batches."); job.prepared = true; return response; })
       .catch(err => { job.error = err.message; return { ok: false, message: err.message }; })
       .finally(() => { job.preparing = false; job.promise = null; progress(job); });
@@ -130,7 +131,7 @@
     let idle=0, step=0, lastHeight=-1;
     try {
       if (current !== job || job.aborted) return;
-      const lease = await send({type:"IG_TAB_BEGIN",sessionId:job.id});
+      const lease = await send({type:"IG_TAB_BEGIN",sessionId:job.id,epoch:job.epoch});
       job.lease = lease.ok;
       for (;current === job && job.running;step++) {
         if (!sameProfile(job)) { job.error="Profile changed. Start again on the intended profile."; job.aborted=true; break; }
@@ -173,7 +174,7 @@
       options.delayMs = Math.max(1200, Math.min(60000, Number(options.delayMs) || 1200));
       options.maxScrolls = Math.max(0, Math.floor(Number(options.maxScrolls) || 0));
       options.idleLimit = Math.max(1, Math.min(100, Math.floor(Number(options.idleLimit) || 5)));
-      current = { profile, url: location.origin + "/" + profile + "/", id: "ig_" + Date.now() + "_" + Math.random().toString(36).slice(2), options, tracker: rangeTracker(options.imageFrom,options.imageTo), running: true };
+      current = { epoch:message.epoch, profile, url: location.origin + "/" + profile + "/", id: "ig_" + Date.now() + "_" + Math.random().toString(36).slice(2), options, tracker: rangeTracker(options.imageFrom,options.imageTo), running: true };
       window.scrollTo(0, 0);
       const job = current;
       reply({ ok: true });
@@ -189,7 +190,7 @@
     if (message.type === "DOWNLOAD_INSTAGRAM_IMAGES") {
       const job = current;
       if (!job || !sameProfile(job) || job.running || job.finishing || job.aborted) { reply({ ok: false, message: "Finish collection on the intended profile first." }); return; }
-      prepare(job).then(result => result.ok ? send({ type: "START_INSTAGRAM_BATCHES", sessionId: job.id }) : result).then(reply).catch(err => reply({ ok: false, message: err.message }));
+      prepare(job).then(result => result.ok ? send({ type: "START_INSTAGRAM_BATCHES", sessionId: job.id, epoch:job.epoch }) : result).then(reply).catch(err => reply({ ok: false, message: err.message }));
       return true;
     }
   });
