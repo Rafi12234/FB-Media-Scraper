@@ -463,7 +463,7 @@ function sendResolveImages(urls, requestId, sessionId, pageTitle, pageUrl) {
       (response) => {
       const err = chrome.runtime.lastError;
       if (err) {
-        resolve({ images: [] });
+        resolve({ ok:false, images: [], message:err.message });
         return;
       }
       resolve(response || {});
@@ -477,6 +477,7 @@ function resetLocal() {
   state.running=false; state.finishing=false; state.resolvingImages=false; state.resolveSessionId="";
   state.images.clear(); state.imageCandidates.clear(); state.videos.clear(); state.videoResolved.clear();
   state.tracker=null; state.completion=""; state.error=""; state.epoch=null;
+  state.scrollCount=0;state.idleCount=0;state.lastHeight=0;
 }
 async function resolveFullSizeImages(generation) {
   if (generation!==state.generation || !state.options.includeImages) return;
@@ -558,7 +559,7 @@ chrome.runtime.onMessage.addListener((message,sender,sendResponse)=>{
   }
 
   if (message.type === "IMAGE_RESOLVE_BATCH") {
-    if (message.sessionId && message.sessionId !== state.resolveSessionId) {
+    if (!state.resolveSessionId || message.sessionId !== state.resolveSessionId) {
       return;
     }
     const batchImages = Array.isArray(message.images) ? message.images : [];

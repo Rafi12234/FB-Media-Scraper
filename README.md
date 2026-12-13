@@ -57,7 +57,7 @@ Instagram and Facebook CDN permissions are used to download selected images.
 
 1. Open a public Instagram profile (main post grid, not the home feed or a Reel).
 2. Open the extension, keep Include images enabled, set the optional image range, and click Start.
-3. The extension scrolls from the top and collects the largest image URL advertised by each rendered post tile, deduplicated by post ID. Keep the profile tab open. Stop ends collection and prepares collected images.
+3. The extension scrolls from the top and collects the largest advertised image URL only for selected eligible post tiles, deduplicated by post ID. Keep the profile tab open. Stop ends collection and prepares collected images.
 4. With automatic downloads enabled, selected images are queued as resumable ZIP batches; otherwise click Download Media Files or an individual Download / Resume batch button. The range is applied during collection using options from Start.
 5. ZIPs are named `instagram_media_YYYYMMDD_HHMMSS.zip` (part suffixes for multiple batches). Image filenames include the profile name and discovery index.
 

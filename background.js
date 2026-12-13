@@ -1,7 +1,9 @@
 importScripts("recovery.js", "batch_download.js");
 
 let downloadInProgress = false;
+let mediaOwner = null;
 let imageResolveInProgress = false;
+let resolveOwner = null;
 let imageResolveCancel = false;
 let batchDownloadInProgress = false;
 const imageResolveSessions = new Map();
@@ -206,6 +208,7 @@ async function createAndDownloadZip(entries, zipName, progressInfo, canceled=()=
   let zipBlob;
   try {
     zipBlob = await buildZip(entries, (progress) => {
+      if(canceled() || resetting)throw new Error('Reset');
       sendProgress({
         type: "DOWNLOAD_PROGRESS",
         stage: "zip",
@@ -215,13 +218,14 @@ async function createAndDownloadZip(entries, zipName, progressInfo, canceled=()=
       });
     });
   } catch (err) {
-    sendProgress({
+    if(!canceled() && !resetting)sendProgress({
       type: "DOWNLOAD_ERROR",
       message: `Zip build failed: ${err && err.message ? err.message : "Unknown error"}`
     });
     return null;
   }
 
+  if(canceled() || resetting)return null;
   sendProgress({ type: "DOWNLOAD_PROGRESS", stage: "zip", current: entries.length, total: entries.length, ...zipProgress });
 
   if (zipBlob.size > MAX_ZIP_BYTES) {
@@ -254,7 +258,7 @@ async function createAndDownloadZip(entries, zipName, progressInfo, canceled=()=
     if(resetting || canceled())return null;
     await downloadFile(zipUrl, zipName, canceled);
   } catch (err) {
-    sendProgress({
+    if(!canceled() && !resetting)sendProgress({
       type: "DOWNLOAD_ERROR",
       message: `Zip download failed: ${err && err.message ? err.message : "Unknown error"}`
     });
@@ -889,7 +893,8 @@ async function resolveImagesSequential(urls, context) {
     const source = list[index];
     const candidate = source && typeof source === "object"
       ? source : { url: source, index: index + 1 };
-    const bestUrl = candidate.direct ? candidate.url : await resolveImageInTab(candidate.url);
+    let bestUrl='';
+    try {bestUrl=candidate.direct ? candidate.url : await resolveImageInTab(candidate.url);}catch(_){/* unavailable photo; continue */}
     if (!isCurrentEpoch(context.epoch) || !imageResolveSessions.has(sessionId)) break;
     if (bestUrl && !resolved.has(bestUrl)) {
       resolved.add(bestUrl);
@@ -950,6 +955,7 @@ async function resolveImagesSequential(urls, context) {
             session.downloadedBatches.has(readyBatchIndex) ||
             activeBatchDownloads.has(session.sessionId + ":" + readyBatchIndex)) return;
           const outcome = await runImageBatch(session, readyBatchIndex);
+          if(session.canceled || !isCurrentEpoch(context.epoch))return;
           if (!outcome.ok) {
             session.autoDownloadPaused = true;
             sendProgress({
@@ -990,6 +996,7 @@ async function downloadMedia(payload) {
   }
 
   downloadInProgress = true;
+  const owner={};mediaOwner=owner;
 
   try {
     const timestamp = payload.timestamp || formatTimestamp(new Date());
@@ -1118,7 +1125,7 @@ async function downloadMedia(payload) {
   } catch (err) {
     if(isCurrentEpoch(epoch))sendProgress({ type: "DOWNLOAD_ERROR", message: "Download failed" });
   } finally {
-    downloadInProgress = false;
+    if(mediaOwner===owner){downloadInProgress=false;mediaOwner=null;}
   }
 }
 
@@ -1150,6 +1157,7 @@ async function handleResolveImagesMessage(message, sender, sendResponse) {
   });
 
   imageResolveInProgress = true;
+  resolveOwner=sessionId;
   imageResolveCancel = false;
   resolveImagesSequential(urls, {
     sessionId,
@@ -1157,14 +1165,12 @@ async function handleResolveImagesMessage(message, sender, sendResponse) {
     epoch:message.epoch, autoDownload: Boolean(message.autoDownloadImages)
   })
     .then((result) => {
-      imageResolveInProgress = false;
       const canceled = imageResolveCancel || !isCurrentEpoch(message.epoch);
-      imageResolveCancel = false;
+      if(resolveOwner===sessionId){imageResolveInProgress=false;resolveOwner=null;imageResolveCancel=false;}
       sendResponse({ ok: true, images: result.images || [], skipped: result.skipped || 0, canceled });
     })
     .catch(() => {
-      imageResolveInProgress = false;
-      imageResolveCancel = false;
+      if(resolveOwner===sessionId){imageResolveInProgress=false;resolveOwner=null;imageResolveCancel=false;}
       sendResponse({ ok: false, images: [], skipped: 0 });
     });
 }
@@ -1293,6 +1299,8 @@ async function resetAllScrapes() {
   resetting=true;
   resetEpoch="reset_"+Date.now()+"_"+Math.random().toString(36).slice(2);
   imageResolveCancel=true;
+  imageResolveInProgress=false;resolveOwner=null;downloadInProgress=false;mediaOwner=null;
+  autoDownloadQueue=Promise.resolve();
   for(const session of imageResolveSessions.values()){session.canceled=true;session.autoPending=false;}
   imageResolveSessions.clear();
   try {
@@ -1328,7 +1336,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     handleResolveImagesMessage(message, sender, sendResponse).catch(err => sendResponse({ ok: false, message: err.message, images: [] })); return true;
   }
   if (message.type === "CANCEL_RESOLVE_IMAGES") { imageResolveCancel = true; sendResponse({ ok: true }); return; }
-  if (message.type === "GET_BATCH_STATUS") return respond(listBatchStatuses().then(batches => ({ ok: true, batches })));
+  if (message.type === "GET_BATCH_STATUS") return respond(listBatchStatuses().then(batches => ({ ok: !resetting, batches: resetting?[]:batches, epoch:resetEpoch })));
   if (message.type === "SAVE_PARTIAL_BATCH") return respond(savePartialBatch(String(message.sessionId || ""), Number(message.batchIndex) || 0));
   if (message.type === "DOWNLOAD_IMAGE_BATCH") {
     handleDownloadImageBatchMessage(message, sendResponse).catch(err => sendResponse({ ok: false, message: err.message })); return true;

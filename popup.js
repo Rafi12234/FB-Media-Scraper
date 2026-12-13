@@ -56,7 +56,7 @@ function clearBatchSection() {
 function restoreBatchButtons() {
   const revision=uiRevision;
   chrome.runtime.sendMessage({ type: "GET_BATCH_STATUS" }, (response) => {
-    if (resetBusy || revision!==uiRevision || chrome.runtime.lastError || !response || !Array.isArray(response.batches)) return;
+    if (resetBusy || revision!==uiRevision || chrome.runtime.lastError || !response || !Array.isArray(response.batches) || (currentEpoch!=null && response.epoch!==currentEpoch)) return;
     response.batches.forEach(addBatchButton);
   });
 }
@@ -497,8 +497,10 @@ chrome.runtime.onMessage.addListener((message) => {
   chrome.runtime.sendMessage({type:"GET_SCRAPE_EPOCH"}).then(r=>{if(!resetBusy)currentEpoch=r.epoch;}).catch(()=>{});
   restoreBatchButtons();
 
+  const revision=uiRevision;
   sendToActiveTab({ type: "GET_STATUS" })
     .then((data) => {
+      if(resetBusy || revision!==uiRevision)return;
       updateCounts(data.images, data.videos);
       if (data.error) {
         setStatus(data.error);
